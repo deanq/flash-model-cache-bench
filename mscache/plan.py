@@ -39,7 +39,9 @@ SIZE_GB = {"allenai/OLMo-2-1124-13B-Instruct": 27.4,
            "Qwen/Qwen2-72B-Instruct": 145.4,
            "Qwen/Qwen2.5-Math-72B-Instruct": 145.4,
            "allenai/OLMo-2-0325-32B-Instruct": 64.5,
-           "meta-llama/Llama-3.1-8B": 32.1}
+           "meta-llama/Llama-3.1-8B": 32.1,
+           "ibm-granite/granite-34b-code-instruct-8k": 67.4,   # 2026-12-01
+           "ibm-granite/granite-34b-code-base-8k": 67.4}
 FAILURE_SIZE_GB = 1.0      # S8 loads fail before (or instead of) a pull
 PILOT_S2 = (("allenai/OLMo-2-1124-13B-Instruct", 60), ("tiiuae/Falcon3-10B-Instruct", 600))
 PILOT_S9 = "ibm-granite/granite-3.3-8b-instruct"
@@ -56,7 +58,12 @@ M = {"S1": "Qwen/Qwen1.5-32B-Chat",
      # would hit a cached copy; this set (all 141.1 GB, ungated) is new to every DC
      "S3": {10: "deepseek-ai/DeepSeek-R1-Distill-Llama-70B", 30: "nvidia/Llama-3.1-Nemotron-70B-Instruct-HF",
             60: "allenai/Llama-3.1-Tulu-3-70B"},
-     "S4": "01-ai/Yi-1.5-34B-Chat",
+     # 12-01: Yi-1.5-34B-Chat was pulled in MTL and MO-1 (11-22, 11-25), so LRU may hold it on several
+     # machines and a "peer" could mount a local copy. Forced-peer S4 uses a model per DC that no run has
+     # used, ungated, ~67 GB, rarely downloaded (a popular model may sit in the DC from other customers)
+     "S4": {"CA-MTL-1": "ibm-granite/granite-34b-code-instruct-8k",
+            "US-MO-1": "ibm-granite/granite-34b-code-base-8k",
+            "default": "01-ai/Yi-1.5-34B-Chat"},
      # 11-25: the 11-22/11-25 cold set (Qwen1.5-72B-Chat, Smaug-72B, Qwen2.5-72B) is now cached by LRU on
      # MTL and MO-1 machines, so a rerun there would not be cold; this set is new to every DC
      "S5_cold": ("Qwen/Qwen2.5-72B-Instruct", "Qwen/Qwen2-72B-Instruct", "Qwen/Qwen2.5-Math-72B-Instruct"),
@@ -99,10 +106,14 @@ def _core(dc: str, gpu: str) -> Lane:
     return [[s] for s in scs]
 
 
+def s4_model(dc: str) -> str:
+    return M["S4"].get(dc, M["S4"]["default"])
+
+
 def _contention(dc: str, gpu: str) -> Lane:
     """S4 (holder + 3 peers) then S5+ (warm redeploy during 3 cold pulls); arms of each overlap."""
     kw = {"dc": dc, "gpu": gpu}
-    return [spec.s4(**kw, model=M["S4"]), spec.s5(**kw, cold=list(M["S5_cold"]), warm=M["S5_warm"])]
+    return [spec.s4(**kw, model=s4_model(dc)), spec.s5(**kw, cold=list(M["S5_cold"]), warm=M["S5_warm"])]
 
 
 def matrix(dc: str, gpu: str, *, window: int) -> list[Lane]:

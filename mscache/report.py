@@ -51,9 +51,13 @@ def _scenario(key: tuple[str, str], recs: list[dict]) -> list[str]:
             f"- same machine as previous load: yes={same[True]} no={same[False]}; pod-only pods (taint): {taint}"]
 
 
+def _cell(flag: bool | None) -> str:
+    return "" if flag is None else str(flag)   # False must print, not vanish as falsy
+
+
 def _join_rows(recs: list[dict]) -> list[str]:
     cols = ["scenario", "role", "endpoint", "pod", "worker", "machine", "model", "revision", "GB", "outcome",
-            "staging_s", "submit_to_container_s", *JOIN_PHASES]
+            "staging_s", "submit_to_container_s", "attempt", "fresh_machine", *JOIN_PHASES]
     rows = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in (r for r in recs if r["kind"] == "load"):
         gb = f"{r['staged_bytes'] / 1e9:.1f}" if r.get("staged_bytes") else ""
@@ -62,7 +66,7 @@ def _join_rows(recs: list[dict]) -> list[str]:
         staging = f"{r['staging_s']} (from {_staging_from(r)})" if r.get("staging_s") is not None else ""
         cells = [f"{r['scenario']} {r['arm']}".strip(), r["role"], r["endpoint_id"], r["pod_id"], worker,
                  r["machine_id"], r["model"], r["revision"], gb, outcome, staging, _submit_to_container(r),
-                 *(r["phases_utc"].get(p) for p in JOIN_PHASES)]
+                 r.get("attempt"), _cell(r.get("fresh_machine")), *(r["phases_utc"].get(p) for p in JOIN_PHASES)]
         rows.append("| " + " | ".join(str(c or "") for c in cells) + " |")
     return rows
 

@@ -427,13 +427,81 @@ def test_s8_takes_a_bad_revision_or_unreadable_repo():
         spec.s8(dc="CA-MTL-1", gpu="a40", model="m/a:", arm="badrev")
 
 
-def test_s4_holder_signals_ready_and_peers_wait_for_the_copy_to_settle():
-    holder, *peers = spec.s4(dc="US-TX-3", gpu="l40s", model="m/a", peers=3)
-    assert holder.arm == "holder" and [p.arm for p in peers] == ["peer1", "peer2", "peer3"]
-    assert holder.deploys[0].signal == "S4:m/a" and holder.deploys[0].hold_s >= spec.S4_HOLD_S
-    for p in peers:
-        assert _kinds(p) == ["Await", "Idle", "Deploy"] and p.steps[0].tag == "S4:m/a"
-        assert p.steps[1].seconds == spec.READY_HOLD_S and p.model == "m/a"
+H4, P1, GONE = "S4home:m/a", "S4peer1:m/a", "S4gone:m/a"
+
+
+def test_s4_forces_peer_pulls_peer1_beside_the_holder_then_two_peers_after_it_is_gone():
+    holder, p1, *later = spec.s4(dc="US-MO-1", gpu="a100", model="m/a", peers=3)
+    assert holder.arm == "holder" and [p.arm for p in (p1, *later)] == ["peer1", "peer2", "peer3"]
+    assert _kinds(holder) == ["Deploy", "Teardown", "Signal"] and holder.steps[2].tag == GONE
+    seed = holder.deploys[0]
+    assert (seed.role, seed.pin, seed.hold_s) == ("seed", H4, spec.S4_HOLD_S)
+    assert _kinds(p1) == ["Await", "Deploy"] and p1.steps[0].tag == H4
+    d1 = p1.deploys[0]
+    assert (d1.role, d1.avoid, d1.pin, d1.tries, d1.signal) == ("measure", H4, H4, spec.S4_AVOID_TRIES, P1)
+    for p in later:
+        assert _kinds(p) == ["Await", "Await", "Deploy"] and [p.steps[0].tag, p.steps[1].tag] == [P1, GONE]
+        d = p.deploys[0]
+        assert (d.role, d.avoid, d.pin, d.tries, d.signal) == ("measure", H4, H4, spec.S4_AVOID_TRIES, None)
+    assert all(sc.model == "m/a" for sc in (holder, p1, *later))
+
+
+def test_s4_holder_signals_gone_only_after_its_worker_has_left():
+    holder, *_ = spec.s4(dc="US-MO-1", gpu="a100", model="m/a", peers=1)
+    clock, signals, busy, lines = FakeClock(), {}, {}, []
+    result = _driver(clock, FakeRunpod(clock, machines=("mH",)), lines, signals, busy).run(holder)
+    assert result.ok and signals[H4].is_set() and signals[GONE].is_set()
+    events = [r["event"] for r in lines if r["kind"] == "event"]
+    assert events.index("teardown_done") < max(i for i, e in enumerate(events) if e == "signal")
+    assert set(busy[H4].values()) == {"mH"}
+
+
+def _peer_run(machines, holding):
+    """One forced peer against machines already holding the model (`holding`: pod id -> machine)."""
+    _, p1, *_ = spec.s4(dc="US-MO-1", gpu="a100", model="m/a", peers=1)
+    clock, signals, busy, lines = FakeClock(), _set(H4), {H4: dict(holding)}, []
+    rp = FakeRunpod(clock, machines=machines)
+    result = _driver(clock, rp, lines, signals, busy).run(p1)
+    return rp, [r for r in lines if r["kind"] == "load"], result, signals, busy
+
+
+def test_peer_placed_on_the_holder_machine_is_aborted_and_redeployed_until_it_lands_elsewhere():
+    rp, loads, result, signals, busy = _peer_run(("mH", "mA"), {"hpod": "mH"})
+    assert result.ok
+    assert [(r["machine_id"], r["fresh_machine"], r["failure"], r["attempt"]) for r in loads] == [
+        ("mH", False, "off_target", 1), ("mA", True, None, 2)]
+    # the accepted peer claims its machine, so later peers avoid it too; the aborted one claims nothing
+    assert sorted(busy[H4].values()) == ["mA", "mH"] and signals[P1].is_set()
+    assert len(rp.created) == 2 and sorted(rp.deleted) == ["ep1", "ep2"]
+
+
+def test_peer_that_only_finds_holding_machines_runs_on_its_last_try_and_says_so():
+    rp, loads, result, _, _ = _peer_run(("mH",), {"hpod": "mH"})
+    assert result.ok
+    assert [(r["fresh_machine"], r["failure"]) for r in loads] == [
+        (False, "off_target"), (False, "off_target"), (False, None)]
+    assert len(rp.created) == len(rp.deleted) == spec.S4_AVOID_TRIES
+
+
+def test_a_later_peer_avoids_an_earlier_peers_machine_as_well_as_the_holders():
+    _, loads, result, _, busy = _peer_run(("mA", "mB"), {"hpod": "mH", "peer1pod": "mA"})
+    assert result.ok
+    assert [(r["machine_id"], r["fresh_machine"]) for r in loads] == [("mA", False), ("mB", True)]
+    assert sorted(busy[H4].values()) == ["mA", "mB", "mH"]
+
+
+def test_untargeted_loads_record_fresh_machine_as_none():
+    _, lines, _, _ = _run(spec.s1(dc="CA-MTL-1", gpu="a40", model="m/a"))
+    assert next(r for r in lines if r["kind"] == "load")["fresh_machine"] is None
+
+
+def test_plan_gives_each_peer_dc_its_own_s4_model_never_used_before():
+    m_mtl = plan.s4_model("CA-MTL-1")
+    m_mo1 = plan.s4_model("US-MO-1")
+    assert m_mtl != m_mo1 and plan.M["S4"]["default"] not in (m_mtl, m_mo1)
+    assert all(m in plan.SIZE_GB for m in (m_mtl, m_mo1))
+    s4 = [s for lane in plan.matrix("US-MO-1", "a100", window=2) for b in lane for s in b if s.sid == "S4"]
+    assert {s.model for s in s4} == {m_mo1}
 
 
 def test_s5_arms_and_models():
@@ -510,7 +578,7 @@ def test_deploy_signal_fires_once_the_job_is_running_and_releases_the_waiter():
     signals = {}
     rp = FakeRunpod(clock, run_s=spec.S4_HOLD_S)
     Driver(rp, run_id="t1", sink=lambda r: None, now=clock.now, sleep=clock.sleep, signals=signals).run(holder)
-    assert signals["S4:m/a"].is_set()
+    assert signals[H4].is_set()
     rp2 = FakeRunpod(clock)
     lines = []
     result = Driver(rp2, run_id="t1", sink=lines.append, now=clock.now, sleep=clock.sleep,
@@ -803,3 +871,12 @@ def test_deploy_timeout_override_lets_a_long_queued_load_finish():
     _, _, long_, _ = _run(sc(timeout_s=spec.S5_ROUND_TIMEOUT_S), run_s=run_s)
     assert not short.ok and "timeout" in short.reason
     assert long_.ok
+
+
+def test_report_join_table_shows_s4_peer_attempts_and_whether_the_machine_was_fresh():
+    _, loads, _, _, _ = _peer_run(("mH", "mA"), {"hpod": "mH"})
+    lines = report.render(loads).splitlines()
+    header = next(line for line in lines if line.startswith("| scenario"))
+    cols = [c.strip() for c in header.strip("|").split("|")]
+    rows = [[c.strip() for c in line.strip("|").split("|")] for line in lines if line.startswith("| S4 peer1")]
+    assert [(r[cols.index("attempt")], r[cols.index("fresh_machine")]) for r in rows] == [("1", "False"), ("2", "True")]

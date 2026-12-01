@@ -18,7 +18,7 @@ DONE = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}
 GONE = {"EXITED", "TERMINATED"}
 LIVE_WORKERS = ("initializing", "running", "idle", "ready")
 RUNNING = ("IN_PROGRESS", "COMPLETED")   # handler up: the copy is staged on the host
-OFF_TARGET = "off_target"                # S5 warm placed off the cold machines; aborted and redeployed
+OFF_TARGET = "off_target"                # S5 placed off target / S4 peer placed on a holding machine; redeployed
 _BUSY_LOCK = threading.Lock()            # the busy table is shared by every Driver thread of a run
 
 
@@ -45,7 +45,7 @@ class _Stop(Exception):
 
 
 class _Watch:
-    """One load's per-poll side effects: the S4 signal, S5 seed pin, co-land targeting and busy marking."""
+    """One load's per-poll side effects: signals, pins, S4 avoid, S5 co-land targeting and busy marking."""
 
     def __init__(self, drv: "Driver", d: spec.Deploy, abort_off_target: bool):
         self.drv, self.d, self.abort = drv, d, abort_off_target
@@ -53,6 +53,7 @@ class _Watch:
         self.pinned: set[str] = set()      # pod ids recorded under d.pin (never released)
         self.released = False
         self.co_landed: bool | None = None
+        self.fresh: bool | None = None     # S4: placed on a machine with no copy (None: not judged)
         self.placed: dict = {}   # the pod co_landed was judged on (an aborted job has no workerId)
 
     def __call__(self, seen: dict[str, dict], status: dict) -> str | None:
@@ -61,6 +62,10 @@ class _Watch:
             self.drv._set(self.d.signal)
         placed = sorted((p for p in seen.values() if p.get("machineId")),
                         key=lambda p: phases.epoch(p.get("createdAt")) or 0)
+        if self.d.avoid and placed and self.fresh is None:
+            self.placed = placed[0]
+            if not self._claim_if_fresh() and self.abort:
+                return OFF_TARGET
         if self.d.pin:
             for p in placed:
                 self._pin(p["id"], p["machineId"])
@@ -78,6 +83,19 @@ class _Watch:
             if running:
                 self.release()
         return None
+
+    def _claim_if_fresh(self) -> bool:
+        """Check and claim in one step: parallel peers placed at once must not both take one machine."""
+        pid, machine = self.placed["id"], self.placed["machineId"]
+        with _BUSY_LOCK:
+            self.fresh = machine not in set(self.drv.busy.get(self.d.avoid, {}).values())
+            claim = bool(self.d.pin) and (self.fresh or not self.abort)
+            if claim:
+                self.drv.busy.setdefault(self.d.pin, {})[pid] = machine
+        if claim:
+            self.pinned.add(pid)
+            self.drv._event("pin", tag=self.d.pin, pod_id=pid, machine_id=machine)
+        return self.fresh
 
     def _pin(self, pid: str, machine: str) -> None:
         if pid in self.pinned:
@@ -193,6 +211,8 @@ class Driver:
                 self._await(tag)
             case spec.Idle(seconds=s):
                 self.sleep(s)
+            case spec.Signal(tag=tag):
+                self._set(tag)
 
     def _await(self, tag: str) -> None:
         ev, deadline = self._signal(tag), self.now() + spec.AWAIT_TIMEOUT_S
@@ -291,7 +311,9 @@ class Driver:
                 "same_machine_as_prev": (rec["machine_id"] == last) if last and rec["machine_id"] else None,
                 "attempt": attempt,
                 # S5 warm: placed on a machine where a cold pull was still staging (None: not targeted)
-                "co_landed": watch.co_landed if d.co_land else None}
+                "co_landed": watch.co_landed if d.co_land else None,
+                # S4 peer: placed on a machine holding no copy (not the holder's, not an earlier peer's)
+                "fresh_machine": watch.fresh if d.avoid else None}
         if failure == OFF_TARGET:
             rec |= {"outcome": OFF_TARGET, "outcome_estimated": False, "outcome_rule": None}
         rec = self._emit(rec)

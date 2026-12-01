@@ -23,8 +23,12 @@ ROUND_TIMEOUT_S = 30 * 60
 TEARDOWN_TIMEOUT_S = 600
 SETTLE_S = 60
 IDLE_TIMEOUT_S = 5
-# S4 holder keeps its worker while the peers place (ready + 2 min settle + ~1-3 min placement)
-S4_HOLD_S = 300
+# S4 holder keeps its worker up while peer1 places and pulls from it (placement + up to 2 aborted tries
+# + a ~65 GB peer pull at the 11-22 ~110 MB/s), so peer1 measures a peer whose holder is alive
+S4_HOLD_S = 600
+# 11-25 MO-1: all 3 peers landed on the holder's machine (a local copy, not a peer pull). Placement
+# ignores the cache, so a peer placed on a machine that holds the model is aborted and redeployed
+S4_AVOID_TRIES = 3
 # S5+: after the first cold pull lands on the seed's machine, the others get this long before warm deploys
 S5_WARM_DELAY_S = 30
 # the customer path cannot pin a machine, so cold pulls and the warm measure redeploy until they land on
@@ -78,6 +82,9 @@ class Deploy:
     # S5: record this load's machine under the tag for others to co_land on (kept after the load ends);
     # the tag is signalled once the job is running (the copy is staged on that machine)
     pin: str | None = None
+    # S4: the inverse of co_land: a load placed on a machine recorded under this tag is aborted and
+    # redeployed (up to `tries`); with pin set to the same tag, an accepted load claims its machine too
+    avoid: str | None = None
     timeout_s: int = ROUND_TIMEOUT_S
 
 
@@ -118,7 +125,13 @@ class Idle:
     seconds: int
 
 
-Step = Deploy | Teardown | AwaitScaleDown | Recreate | Interrupt | Await | Idle
+@dataclass(frozen=True)
+class Signal:
+    """Set a tag for other scenarios' Await (S4: the holder's worker has left)."""
+    tag: str
+
+
+Step = Deploy | Teardown | AwaitScaleDown | Recreate | Interrupt | Await | Idle | Signal
 
 
 @dataclass(frozen=True)
@@ -202,14 +215,20 @@ def s8(*, dc: str, gpu: str, model: str, arm: str) -> Scenario:
 
 
 def s4(*, dc: str, gpu: str, model: str, peers: int = 3) -> list[Scenario]:
-    """Peer vs origin: a holder pulls the model; once it is running and settled, `peers` endpoints with
-    the same model deploy at once. Peers landing on other machines are peer-pull candidates (the main
-    Mac's host-log join says peer or origin). Run in peer-live DCs only."""
-    tag = f"S4:{model}"
-    holder = Scenario("S4", "holder", dc, gpu, model, (Deploy("seed", S4_HOLD_S, signal=tag),))
-    rest = [Scenario("S4", f"peer{n}", dc, gpu, model, (Await(tag), Idle(READY_HOLD_S), Deploy("measure", READY_HOLD_S)))
-            for n in range(1, peers + 1)]
-    return [holder, *rest]
+    """Peer vs origin, with peer pulls forced. The holder pulls the model and pins its machine. peer1
+    deploys once the holder's copy is staged, while the holder is still up: one peer, one holder.
+    After peer1 is staged and the holder's worker has left, the other peers deploy together: the
+    retained copies serve 2 peers at once. Every peer must land on a machine with no copy (not the
+    holder's, not an earlier peer's), else it is aborted and redeployed. Run in peer-live DCs only;
+    the host-log join says peer or origin per blob."""
+    home, first, gone = f"S4home:{model}", f"S4peer1:{model}", f"S4gone:{model}"
+    holder = Scenario("S4", "holder", dc, gpu, model, (Deploy("seed", S4_HOLD_S, pin=home), Teardown(), Signal(gone)))
+
+    def peer(signal: str | None = None) -> Deploy:
+        return Deploy("measure", READY_HOLD_S, avoid=home, pin=home, tries=S4_AVOID_TRIES, signal=signal)
+    rest = [Scenario("S4", f"peer{n}", dc, gpu, model, (Await(first), Await(gone), peer()))
+            for n in range(2, peers + 1)]
+    return [holder, Scenario("S4", "peer1", dc, gpu, model, (Await(home), peer(first))), *rest]
 
 
 def s5(*, dc: str, gpu: str, cold: list[str], warm: str | None = None) -> list[Scenario]:
