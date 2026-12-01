@@ -213,6 +213,8 @@ class Driver:
         cut_at = max(created, submitted) + step.after_s
         while self.now() < cut_at:
             self.sleep(min(INTERRUPT_POLL_S, cut_at - self.now()))
+        # lastStartedAt is set at pod create, so only the handler taking the job proves the container is up
+        job_status = self.rp.status(ep, jid).get("status")
         self.rp.set_workers_max(ep, 0)
         self.rp.cancel(ep, jid)
         cut = self.now()
@@ -223,9 +225,9 @@ class Driver:
                     "pod_id": pod["id"], "machine_id": self._cut_machine,
                     "submitted_utc": phases.iso(submitted), "pod_created_utc": phases.iso(created),
                     "teardown_utc": phases.iso(cut), "pod_last_started_utc": phases.iso(started),
-                    "teardown_after_pod_s": round(cut - created, 1),
+                    "teardown_after_pod_s": round(cut - created, 1), "job_status_at_teardown": job_status,
                     # True: the copy was already staged, so this round is an S2 round, not S3
-                    "container_started_before_teardown": started is not None and started <= cut})
+                    "container_started_before_teardown": job_status in RUNNING})
         self._wait_no_live_pods(ep, "teardown")
 
     def _first_new_pod(self, ep: str, jid: str, submitted: float, stale: set[str]) -> dict:

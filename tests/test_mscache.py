@@ -212,7 +212,8 @@ class FakeRunpod:
     def status(self, ep, jid):
         self._advance()
         j = self.jobs[jid]
-        running = j["status"] == "IN_QUEUE" and "pod" in j
+        running = (j["status"] == "IN_QUEUE" and "pod" in j   # the handler takes the job once the container is up
+                   and self.clock.now() >= self.pods_[j["pod"]].get("start_t", 0))
         st = {"id": jid, "status": "IN_PROGRESS" if running else j["status"]}
         if j["status"] == "COMPLETED":
             now = j["t"] + self.place_after + self.run_s
@@ -224,9 +225,9 @@ class FakeRunpod:
     def pods(self, ep):
         self._advance()
         out = {k: dict(v) for k, v in self.pods_.items() if v["desiredStatus"] != "GONE" and v["ep"] == ep}
-        for p in out.values():   # lastStartedAt appears when the container starts
+        for p in out.values():   # live ai-api: lastStartedAt is set at pod create, re-set at container start
             if self.clock.now() < p.get("start_t", 0):
-                p["lastStartedAt"] = None
+                p["lastStartedAt"] = p["createdAt"]
         return out
 
     # live API (11-22 pilot): a pod staging a model or waiting for a GPU is listed desiredStatus EXITED;
