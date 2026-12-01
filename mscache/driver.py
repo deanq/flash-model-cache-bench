@@ -171,7 +171,14 @@ class Driver:
             result.ok, result.reason = False, str(stop)
         finally:
             self._cleanup()
+            self._release_signals(sc)
         return result
+
+    def _release_signals(self, sc: spec.Scenario) -> None:
+        """A stopped scenario's endpoint is gone too, so set its Signal tags: waiters must not hang."""
+        for step in sc.steps:
+            if isinstance(step, spec.Signal):
+                self._set(step.tag)
 
     def _create(self) -> None:
         """A rejected create (S8: bad revision, unreadable repo) is a result, not a crash."""

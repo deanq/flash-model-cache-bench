@@ -36,7 +36,7 @@ class LiveClient:
                 "cmd": ['pip install -q --no-cache-dir --root-user-action=ignore runpod && exec python -u -c "$PROBE_SRC"'],
                 "env": {"PROBE_SRC": HANDLER.read_text()}, "disk": DISK_GB, "dataCenterIds": [sc.dc],
                 "workers": {"min": 0, "max": 0, "idleTimeout": spec.IDLE_TIMEOUT_S},
-                "scaling": {"type": "QUEUE_DELAY", "queueDelay": 1}, "timeout": 600_000,   # caps a hung job; staging is before exec
+                "scaling": {"type": "QUEUE_DELAY", "queueDelay": 1}, "timeout": spec.JOB_TIMEOUT_S * 1000,
                 "flashboot": "OFF", "gpu": pools}
 
     def create(self, name: str, sc: spec.Scenario) -> dict:

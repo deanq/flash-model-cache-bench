@@ -456,6 +456,25 @@ def test_s4_holder_signals_gone_only_after_its_worker_has_left():
     assert set(busy[H4].values()) == {"mH"}
 
 
+def test_failed_holder_still_releases_the_peers_waiting_for_it_to_be_gone():
+    holder, *_ = spec.s4(dc="US-MO-1", gpu="a100", model="m/a", peers=1)
+    clock, signals, busy, lines = FakeClock(), {}, {}, []
+    rp = FakeRunpod(clock, never_place=True)
+    result = _driver(clock, rp, lines, signals, busy).run(holder)
+    assert not result.ok and signals[GONE].is_set()
+    events = [r["event"] for r in lines if r["kind"] == "event"]
+    assert events.index("endpoint_deleted") < events.index("signal")
+
+
+def test_every_planned_hold_ends_well_inside_the_job_timeout():
+    """US-MO-1 12-01: a 600 s holder hold on a 600 s executionTimeout failed the holder."""
+    lanes = [lane for dc in (*plan.LRU_DCS, *plan.CONTROL_DCS) for w in (1, 2) for lane in plan.matrix(dc, "a40", window=w)]
+    holds = {d.hold_s for lane in lanes for batch in lane for sc in batch for d in sc.deploys}
+    assert holds and max(holds) <= spec.JOB_TIMEOUT_S - spec.JOB_TIMEOUT_MARGIN_S
+    assert LiveClient(rp=object())._body("n", spec.s1(dc="CA-MTL-1", gpu="a40", model="m/a"))["timeout"] == \
+        spec.JOB_TIMEOUT_S * 1000
+
+
 def _peer_run(machines, holding):
     """One forced peer against machines already holding the model (`holding`: pod id -> machine)."""
     _, p1, *_ = spec.s4(dc="US-MO-1", gpu="a100", model="m/a", peers=1)

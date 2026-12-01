@@ -23,9 +23,13 @@ ROUND_TIMEOUT_S = 30 * 60
 TEARDOWN_TIMEOUT_S = 600
 SETTLE_S = 60
 IDLE_TIMEOUT_S = 5
+# endpoint executionTimeout: caps a hung job (staging is before exec). Every hold must end a margin
+# inside it: 12-01 MO-1 a 600 s holder hold on a 600 s timeout failed the holder
+JOB_TIMEOUT_S = 600
+JOB_TIMEOUT_MARGIN_S = 60
 # S4 holder keeps its worker up while peer1 places and pulls from it (placement + up to 2 aborted tries
 # + a ~65 GB peer pull at the 11-22 ~110 MB/s), so peer1 measures a peer whose holder is alive
-S4_HOLD_S = 600
+S4_HOLD_S = JOB_TIMEOUT_S - JOB_TIMEOUT_MARGIN_S
 # 11-25 MO-1: all 3 peers landed on the holder's machine (a local copy, not a peer pull). Placement
 # ignores the cache, so a peer placed on a machine that holds the model is aborted and redeployed
 S4_AVOID_TRIES = 3
