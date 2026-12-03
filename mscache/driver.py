@@ -45,6 +45,11 @@ class _Stop(Exception):
     """A load got no worker or stalled; stop the scenario cleanly."""
 
 
+def _member(machine: str | None, machines: set[str]) -> bool | None:
+    """None when either side is unknown (no placement, or no holder machines recorded)."""
+    return machine in machines if machine and machines else None
+
+
 class _Watch:
     """One load's per-poll side effects: signals, pins, S4 avoid, S5 co-land targeting and busy marking."""
 
@@ -355,16 +360,21 @@ class Driver:
                   jids: list[str]) -> tuple[dict, dict, str | None]:
         """Poll every job until all are done (jids may grow by one spread worker). Returns
         (pods by id, job id -> (final status, done time), failure or None)."""
-        watch, seen, finals = _Watch(self, d, False), {}, {}
+        watch, seen, finals, workers = _Watch(self, d, False), {}, {}, {}
         clocks, spread, failure = {"live": None, "throttled": None}, False, None
         while len(finals) < len(jids):
             self.sleep(POLL_S)
             seen |= {k: v for k, v in self.rp.pods(ep).items() if k not in stale}
             for j in jids:
-                if j not in finals and (st := self.rp.status(ep, j)).get("status") in DONE:
+                if j in finals:
+                    continue
+                st = self.rp.status(ep, j)
+                if st.get("workerId"):
+                    workers[j] = st["workerId"]
+                if st.get("status") in DONE:
                     finals[j] = (st, self.now())
             watch(seen, finals[jids[0]][0] if jids[0] in finals else self.rp.status(ep, jids[0]))
-            if d.spread_from and not spread and self._all_on_holders(seen, len(jids), d.spread_from):
+            if d.spread_from and not spread and self._jobs_on_copies(seen, workers, len(jids), d.spread_from):
                 spread = True
                 self.rp.set_workers(ep, len(jids) + 1, len(jids) + 1)
                 jids.append(self.rp.submit(ep, {"hold_s": d.hold_s}))
@@ -380,7 +390,8 @@ class Driver:
 
     def _min_records(self, i: int, d: spec.Deploy, prev: list[dict], submitted: float, jids: list[str],
                      seen: dict, finals: dict, failure: str | None) -> list[dict]:
-        holders = self._busy_machines(d.spread_from) if d.spread_from else set()
+        copies = self._busy_machines(d.spread_from) if d.spread_from else set()
+        seed = self._busy_machines(spec.seed_tag(d.spread_from)) if d.spread_from else set()
         prev_pods = {r["pod_id"] for r in prev if r.get("pod_id")}
         recs, used = [], set()
         for k, j in enumerate(jids):
@@ -394,22 +405,30 @@ class Driver:
                     "job_index": k, "workers_min": len(jids),
                     "resumed": bool(rec["pod_reused"] or rec["pod_id"] in prev_pods),
                     "same_machine_as_prev": None, "co_landed": None, "fresh_machine": None,
-                    # the peer proof: a worker NOT on a machine assigned the model had to pull it
-                    "same_machine_as_holder": (rec["machine_id"] in holders) if holders and rec["machine_id"] else None,
+                    # the peer proof: a worker on no copy machine had to pull it. Seed = the machine that ran
+                    # the holder's job; copies add the holder endpoint's jobless pods (they stage a copy too)
+                    "same_machine_as_holder": _member(rec["machine_id"], seed),
+                    "on_copy_machine": _member(rec["machine_id"], copies),
                     "on_pilot": spec.on_pilot(self._sc.dc, rec["machine_id"])}
             recs.append(self._emit(rec))
         for pid, p in seen.items():
             if pid not in used:   # a worker that took no job (e.g. still staging when the jobs ended)
                 self._emit({"kind": "pod_only", "step": i, "pod_id": pid, "machine_id": p.get("machineId"),
-                            "same_machine_as_holder": p.get("machineId") in holders if holders else None,
+                            "same_machine_as_holder": _member(p.get("machineId"), seed),
+                            "on_copy_machine": _member(p.get("machineId"), copies),
                             "on_pilot": spec.on_pilot(self._sc.dc, p.get("machineId")),
                             "pod_created_utc": phases.iso(phases.epoch(p.get("createdAt"))),
                             "pod_last_started_utc": phases.iso(phases.epoch(p.get("lastStartedAt")))})
+        if d.pin:
+            with _BUSY_LOCK:
+                self.busy[spec.seed_tag(d.pin)] = {r["pod_id"]: r["machine_id"] for r in recs if r["machine_id"]}
         return recs
 
-    def _all_on_holders(self, seen: dict[str, dict], n: int, tag: str) -> bool:
-        machines = [p["machineId"] for p in seen.values() if p.get("machineId")]
-        return len(machines) >= n and set(machines) <= self._busy_machines(tag)
+    def _jobs_on_copies(self, seen: dict[str, dict], workers: dict[str, str], n: int, tag: str) -> bool:
+        """Every job has a worker and each sits on a machine with a copy: no job can measure a peer pull.
+        Judged on job workers, not all pods: a jobless pod off the copies (MO-1 12-03) measures nothing."""
+        machines = [seen.get(w, {}).get("machineId") for w in workers.values()]
+        return len(machines) >= n and all(machines) and set(machines) <= self._busy_machines(tag)
 
     def _poll(self, ep: str, jid: str, submitted: float, stale: set[str],
               watch: Callable[[dict, dict], str | None],

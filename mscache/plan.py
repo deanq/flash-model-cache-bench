@@ -42,7 +42,8 @@ SIZE_GB = {"allenai/OLMo-2-1124-13B-Instruct": 27.4,
            "meta-llama/Llama-3.1-8B": 32.1,
            "ibm-granite/granite-34b-code-instruct-8k": 67.4,   # 2026-12-01
            "ibm-granite/granite-34b-code-base-8k": 67.4,
-           "tiiuae/Falcon3-7B-Base": 14.9}   # 2026-12-03: 4 safetensors shards, bf3d7ed5
+           "tiiuae/Falcon3-7B-Base": 14.9,   # 2026-12-03: 4 safetensors shards, bf3d7ed5
+           "ibm-granite/granite-3.1-8b-base": 16.3}   # 2026-12-03: 4 shards, 39975ba9
 FAILURE_SIZE_GB = 1.0      # S8 loads fail before (or instead of) a pull
 PILOT_S2 = (("allenai/OLMo-2-1124-13B-Instruct", 60), ("tiiuae/Falcon3-10B-Instruct", 600))
 PILOT_S9 = "ibm-granite/granite-3.3-8b-instruct"
@@ -69,7 +70,7 @@ M = {"S1": "Qwen/Qwen1.5-32B-Chat",
      # MTL and MO-1 machines, so a rerun there would not be cold; this set is new to every DC
      # 12-03 LAN-direct proof in TX-3: ~15 GB multi-blob (P2P: TX-3 host disk unverified, keep it small),
      # ungated, little used (3.5k downloads), never in any run or the SDK waves
-     "S4L": "tiiuae/Falcon3-7B-Base",
+     "S4L": "ibm-granite/granite-3.1-8b-base",
      "S5_cold": ("Qwen/Qwen2.5-72B-Instruct", "Qwen/Qwen2-72B-Instruct", "Qwen/Qwen2.5-Math-72B-Instruct"),
      "S5_warm": "allenai/OLMo-2-0325-32B-Instruct",
      "S8_gated": "meta-llama/Llama-3.1-8B",

@@ -295,6 +295,12 @@ def s5(*, dc: str, gpu: str, cold: list[str], warm: str | None = None) -> list[S
     return [warm_sc, *colds]
 
 
+def seed_tag(pin: str) -> str:
+    """Busy-table key for the machine(s) whose pod ran the pinned seed job (the pin tag itself also holds
+    the machines of the endpoint's jobless pods, which stage a copy too)."""
+    return f"{pin}#seed"
+
+
 def s4lan(*, dc: str, gpu: str, model: str) -> list[Scenario]:
     """LAN-direct peer proof (12-03, TX-3 pilot hosts). The holder pulls the model on a min-1 endpoint and
     STAYS UP (graphql unassigns the model when its last pod ends unless LRU covers the DC). Once its copy is

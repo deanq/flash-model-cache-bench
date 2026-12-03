@@ -222,6 +222,8 @@ class FakeRunpod:
         running = (j["status"] == "IN_QUEUE" and "pod" in j   # the handler takes the job once the container is up
                    and self.clock.now() >= self.pods_[j["pod"]].get("start_t", 0))
         st = {"id": jid, "status": "IN_PROGRESS" if running else j["status"]}
+        if running:   # live /status names the worker once the handler has the job
+            st["workerId"] = j["pod"]
         if j["status"] == "COMPLETED":
             now = j["t"] + self.place_after + self.run_s
             st.update(workerId=j["pod"], delayTime=30000, executionTime=1000,
@@ -943,10 +945,13 @@ def test_s4lan_holder_worker_is_not_removed_by_idle_timeout_while_it_waits():
     assert rp.deleted == ["ep1"]
 
 
-def _s4l_peer(machines):
+def _s4l_peer(machines, copies=None, extra_machine=None):
     _, peer = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
-    clock, signals, busy, lines = FakeClock(), _set(H4L), {H4L: {"hpod": "mH"}}, []
+    copies = copies or {"hpod": "mH"}
+    busy = {H4L: copies, spec.seed_tag(H4L): {"hpod": "mH"}}
+    clock, signals, lines = FakeClock(), _set(H4L), []
     rp = FakeRunpod(clock, machines=machines)
+    rp.extra_machine = extra_machine
     result = _driver(clock, rp, lines, signals, busy).run(peer)
     return rp, lines, result, signals
 
@@ -994,3 +999,35 @@ def test_s4lan_records_whether_each_worker_sits_on_a_peer_direct_pilot_host():
     assert [r["on_pilot"] for r in loads] == [True, False]
     assert len(spec.PEER_DIRECT_PILOT["US-TX-3"]) == 26
     assert spec.on_pilot("CA-MTL-1", "7vmo7zjgbayu") is None and spec.on_pilot("US-TX-3", None) is None
+
+
+# 12-03 TX-3: the holder endpoint (max 1) also put jobless pods on no11, which staged a copy (LAN peer pull,
+# DD) and drew every peer worker. Seed machine vs copy machine are separate facts; spread is judged on the
+# machines that actually took the peer's jobs, so jobless off-copy pods (MO-1 b36j) do not suppress it.
+def test_s4lan_holder_records_the_seed_job_machine_apart_from_its_jobless_pods():
+    holder, _ = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
+    clock, lines, busy = FakeClock(), [], {}
+    rp = FakeRunpod(clock, machines=("mH",))
+    rp.extra_machine = "mX"
+    drv = _driver(clock, rp, lines, _set(D4L), busy)
+    assert drv.run(holder).ok
+    assert set(busy[H4L].values()) == {"mH", "mX"}
+    assert set(busy[spec.seed_tag(H4L)].values()) == {"mH"}
+
+
+def test_s4lan_peer_on_a_copy_machine_is_not_the_seed_machine():
+    rp, lines, result, _ = _s4l_peer(("mX", "mH", "mB"), copies={"hpod": "mH", "xpod": "mX"})
+    loads = [r for r in lines if r["kind"] == "load"]
+    assert result.ok
+    assert [(r["machine_id"], r["same_machine_as_holder"], r["on_copy_machine"]) for r in loads] == [
+        ("mX", False, True), ("mH", True, True), ("mB", False, False)]
+    assert sum(r.get("event") == "spread_extra_worker" for r in lines) == 1
+
+
+def test_s4lan_spread_ignores_a_jobless_pod_off_the_copy_machines():
+    # the fake picks machines by pod count, so each extra (jobless) pod on mZ takes a slot
+    rp, lines, result, _ = _s4l_peer(("mH", "mZ", "mH", "mZ", "mB"), extra_machine="mZ")
+    loads = [r for r in lines if r["kind"] == "load"]
+    assert result.ok
+    assert [r["machine_id"] for r in loads] == ["mH", "mH", "mB"]
+    assert sum(r.get("event") == "spread_extra_worker" for r in lines) == 1
