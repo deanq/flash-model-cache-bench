@@ -298,6 +298,12 @@ def s5(*, dc: str, gpu: str, cold: list[str], warm: str | None = None) -> list[S
     return [warm_sc, *colds]
 
 
+def created_tag(pin: str) -> str:
+    """Busy-table key for when each pinned pod was created ({pod id: ISO UTC}): a peer load on a machine
+    where an earlier pod staged the copy measures that pod's pull, not its own (MTL 4uof 12-03)."""
+    return f"{pin}#created"
+
+
 def seed_tag(pin: str) -> str:
     """Busy-table key for the machine(s) whose pod ran the pinned seed job (the pin tag itself also holds
     the machines of the endpoint's jobless pods, which stage a copy too)."""

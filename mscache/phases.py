@@ -45,13 +45,15 @@ def _in_container(out: dict) -> dict[str, float | None]:
             "job_start": now}
 
 
-def _outcome(status: str | None, staging_s: float | None, no_worker: bool) -> str:
+def _outcome(status: str | None, staging_s: float | None, no_worker: bool, repeat: bool = False) -> str:
     if no_worker:
         return "no_worker"
     if status != "COMPLETED":
         return "failed"
     if staging_s is None:
         return "unknown"
+    if repeat:
+        return "repeat_job"   # a worker's later job: its container started for an earlier job
     return "cached" if staging_s <= CACHED_STAGING_MAX_S else "pull"
 
 
@@ -78,7 +80,7 @@ def load_record(*, submitted: float, status: dict, pod: dict, done_seen: float, 
                if t["container_start"] is not None and anchor is not None else None)
     snapshot = out.get("snapshot")
     machine = pod.get("machine") or {}
-    outcome = _outcome(status.get("status"), staging, no_worker)
+    outcome = _outcome(status.get("status"), staging, no_worker, out.get("first_job_on_worker") is False)
     estimated = outcome in ESTIMATED_OUTCOMES
     return {
         "kind": "load",

@@ -74,7 +74,7 @@ class _Watch:
                 return OFF_TARGET
         if self.d.pin:
             for p in placed:
-                self._pin(p["id"], p["machineId"])
+                self._pin(p["id"], p["machineId"], p.get("createdAt"))
             if running:
                 self.drv._set(self.d.pin)
         if self.d.co_land and placed and self.co_landed is None:
@@ -103,11 +103,13 @@ class _Watch:
             self.drv._event("pin", tag=self.d.pin, pod_id=pid, machine_id=machine)
         return self.fresh
 
-    def _pin(self, pid: str, machine: str) -> None:
+    def _pin(self, pid: str, machine: str, created: str | None) -> None:
         if pid in self.pinned:
             return
         with _BUSY_LOCK:
             self.drv.busy.setdefault(self.d.pin, {})[pid] = machine
+            if created:
+                self.drv.busy.setdefault(spec.created_tag(self.d.pin), {})[pid] = created
         self.pinned.add(pid)
         self.drv._event("pin", tag=self.d.pin, pod_id=pid, machine_id=machine)
 
@@ -410,6 +412,7 @@ class Driver:
                     "same_machine_as_holder": _member(rec["machine_id"], seed),
                     "on_copy_machine": _member(rec["machine_id"], copies),
                     "on_pilot": spec.on_pilot(self._sc.dc, rec["machine_id"])}
+            rec |= self._staged_by(rec, d, seen)
             recs.append(self._emit(rec))
         for pid, p in seen.items():
             if pid not in used:   # a worker that took no job (e.g. still staging when the jobs ended)
@@ -423,6 +426,26 @@ class Driver:
             with _BUSY_LOCK:
                 self.busy[spec.seed_tag(d.pin)] = {r["pod_id"]: r["machine_id"] for r in recs if r["machine_id"]}
         return recs
+
+    def _staged_by(self, rec: dict, d: spec.Deploy, seen: dict) -> dict:
+        """Off the seed machine, the earliest other pod (holder copy pod or this endpoint's) created on the
+        same machine before this load's pod: its pull staged the copy, so this load's staging_s is not a
+        pull time (MTL 4uof 12-03: the holder's jobless pod pulled from origin first)."""
+        if not d.spread_from or rec["same_machine_as_holder"] is not False or not rec["machine_id"]:
+            return {"copy_staged_by": None}
+        mine = phases.epoch(rec["phases_utc"].get("pod_created"))
+        with _BUSY_LOCK:
+            holder = dict(self.busy.get(d.spread_from, {}))
+            created = dict(self.busy.get(spec.created_tag(d.spread_from), {}))
+        pods = {pid: (m, phases.epoch(created.get(pid))) for pid, m in holder.items()}
+        pods |= {pid: (p.get("machineId"), phases.epoch(p.get("createdAt"))) for pid, p in seen.items()}
+        earlier = sorted((t, pid) for pid, (m, t) in pods.items()
+                         if pid != rec["pod_id"] and m == rec["machine_id"] and t is not None
+                         and mine is not None and t < mine)
+        if not earlier:
+            return {"copy_staged_by": None}
+        return {"copy_staged_by": earlier[0][1], "outcome": "staged_by_other_pod",
+                "outcome_estimated": False, "outcome_rule": None}
 
     def _jobs_on_copies(self, seen: dict[str, dict], workers: dict[str, str], n: int, tag: str) -> bool:
         """Every job has a worker and each sits on a machine with a copy: no job can measure a peer pull.

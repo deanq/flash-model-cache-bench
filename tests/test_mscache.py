@@ -945,10 +945,10 @@ def test_s4lan_holder_worker_is_not_removed_by_idle_timeout_while_it_waits():
     assert rp.deleted == ["ep1"]
 
 
-def _s4l_peer(machines, copies=None, extra_machine=None):
+def _s4l_peer(machines, copies=None, extra_machine=None, created=None):
     _, peer = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
     copies = copies or {"hpod": "mH"}
-    busy = {H4L: copies, spec.seed_tag(H4L): {"hpod": "mH"}}
+    busy = {H4L: copies, spec.seed_tag(H4L): {"hpod": "mH"}, spec.created_tag(H4L): created or {}}
     clock, signals, lines = FakeClock(), _set(H4L), []
     rp = FakeRunpod(clock, machines=machines)
     rp.extra_machine = extra_machine
@@ -1062,3 +1062,56 @@ def test_only_selects_s4lan_batches_by_model():
     args = argparse.Namespace(dc="CA-MTL-1", gpu="h100", window=3, control=False, only=keep)
     [lane] = _lanes(args)
     assert [[s.model for s in b] for b in lane] == [[m, m] for m in keep.split(",")]
+
+
+# 12-03 DD on MTL 4uof: the holder's jobless pod pulled the 40 GB copy from origin (done 17:52:18Z) before
+# the peer's job pod was even created (17:52:27Z); the peer's 59 s staging was read as a ~300 MB/s pull
+def test_s4lan_holder_records_when_each_copy_pod_was_created():
+    holder, _ = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
+    clock, lines, busy = FakeClock(), [], {}
+    rp = FakeRunpod(clock, machines=("mH",))
+    rp.extra_machine = "mX"
+    assert _driver(clock, rp, lines, _set(D4L), busy).run(holder).ok
+    assert set(busy[spec.created_tag(H4L)]) == set(busy[H4L])
+    assert all(v.endswith("Z") for v in busy[spec.created_tag(H4L)].values())
+
+
+def test_s4lan_peer_on_a_machine_an_earlier_pod_staged_is_not_read_as_a_pull():
+    rp, lines, result, _ = _s4l_peer(("mX", "mH", "mB"), copies={"hpod": "mH", "xpod": "mX"},
+                                     created={"hpod": phases.iso(T0 - 300), "xpod": phases.iso(T0 - 100)})
+    loads = {r["machine_id"]: r for r in lines if r["kind"] == "load"}
+    assert result.ok
+    assert loads["mX"]["copy_staged_by"] == "xpod"
+    assert (loads["mX"]["outcome"], loads["mX"]["outcome_estimated"]) == ("staged_by_other_pod", False)
+    assert loads["mB"]["copy_staged_by"] is None and loads["mB"]["outcome"] in ("cached", "pull")
+    assert loads["mH"]["copy_staged_by"] is None   # the seed machine is its own, known case
+
+
+def test_s4lan_copy_pod_created_after_the_peer_pod_does_not_count():
+    rp, lines, _, _ = _s4l_peer(("mX", "mH", "mB"), copies={"hpod": "mH", "xpod": "mX"},
+                                created={"xpod": phases.iso(T0 + 10_000)})
+    load = next(r for r in lines if r["kind"] == "load" and r["machine_id"] == "mX")
+    assert load["copy_staged_by"] is None
+
+
+# 12-03 TX-3 thk2spz6cve3am: one worker ran two of the peer's jobs back to back; the second is no load
+def test_second_job_on_a_worker_is_not_a_load_estimate():
+    out = _output() | {"first_job_on_worker": False}
+    rec = phases.load_record(submitted=T0, status={"status": "COMPLETED", "workerId": "pod1", "output": out},
+                             pod=_pod(), done_seen=T0 + 170)
+    assert (rec["outcome"], rec["outcome_estimated"], rec["outcome_rule"]) == ("repeat_job", False, None)
+
+
+def test_report_staging_stats_skip_repeat_jobs_and_copies_staged_elsewhere():
+    base = phases.load_record(submitted=T0, status={"status": "COMPLETED", "workerId": "pod1",
+                                                    "output": _output()}, pod=_pod(), done_seen=T0 + 170)
+    ctx = {"scenario": "S4L", "arm": "peer", "endpoint_id": "e", "model": "m/a", "role": "measure",
+           "same_machine_as_prev": None, "attempt": 1}
+    recs = [base | ctx | {"staging_s": 24.0, "copy_staged_by": None},
+            base | ctx | {"staging_s": 59.0, "copy_staged_by": "xpod", "outcome": "staged_by_other_pod",
+                          "outcome_estimated": False},
+            base | ctx | {"staging_s": 5.0, "outcome": "repeat_job", "outcome_estimated": False}]
+    text = report.render(recs)
+    assert "staging_s (excl. ai-api floor): median 24s, worst 24s" in text
+    header = next(line for line in text.splitlines() if line.startswith("| scenario"))
+    assert "copy_staged_by" in header and "| xpod |" in text
