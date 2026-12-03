@@ -26,6 +26,7 @@ class Client(Protocol):
     def create(self, name: str, scenario: spec.Scenario) -> dict: ...
     def delete(self, ep: str) -> None: ...
     def set_workers_max(self, ep: str, n: int) -> None: ...
+    def set_workers(self, ep: str, min_n: int, max_n: int) -> None: ...
     def submit(self, ep: str, payload: dict) -> str: ...
     def status(self, ep: str, job_id: str) -> dict: ...
     def cancel(self, ep: str, job_id: str) -> None: ...
@@ -196,7 +197,7 @@ class Driver:
         if ep is None:   # a failed Recreate already deleted the old one
             return
         try:
-            self.rp.set_workers_max(ep, 0)
+            self.rp.set_workers(ep, 0, 0)   # min workers bill while idle: never leave one behind
         finally:
             self.rp.delete(ep)
             self._event("endpoint_deleted")
@@ -278,13 +279,16 @@ class Driver:
         self._event(f"{what}_timeout", live=[k for k, p in self.rp.pods(ep).items() if p["desiredStatus"] not in GONE])
 
     def _teardown(self, ep: str) -> None:
-        self.rp.set_workers_max(ep, 0)
+        self.rp.set_workers(ep, 0, 0)
         self._wait_no_live_pods(ep, "teardown")
 
     # ------------------------------------------------------------- deploy
     def _deploy_tries(self, i: int, d: spec.Deploy, loads: list[dict]) -> None:
         """One load, or up to d.tries placements when it targets busy machines (S5 warm). A miss is
         aborted at placement, torn down, and redeployed on a fresh endpoint; the last try always runs."""
+        if d.workers_min:
+            loads.extend(self._deploy_min(self._ep, i, d, loads))
+            return
         for attempt in range(1, d.tries + 1):
             rec = self._deploy(self._ep, i, d, loads, attempt=attempt, abort_off_target=attempt < d.tries)
             loads.append(rec)
@@ -332,6 +336,78 @@ class Driver:
         if failure and failure != OFF_TARGET:
             raise _Stop(f"{failure} at step {i} ({rec['outcome']})")
         return rec
+
+    def _deploy_min(self, ep: str, i: int, d: spec.Deploy, prev: list[dict]) -> list[dict]:
+        """workersMin = workersMax = n with n jobs, one per worker; every worker reports its copy. With
+        d.spread_from, one more worker + job if all placed workers sit on machines holding the model."""
+        stale = set(self.rp.pods(ep))
+        self.rp.set_workers(ep, d.workers_min, d.workers_min)
+        submitted = self.now()
+        jids = [self.rp.submit(ep, {"hold_s": d.hold_s}) for _ in range(d.workers_min)]
+        seen, finals, failure = self._poll_min(ep, d, submitted, stale, jids)
+        recs = self._min_records(i, d, prev, submitted, jids, seen, finals, failure)
+        failure = failure or next((r["failure"] for r in recs if r["failure"]), None)
+        if failure:
+            raise _Stop(f"{failure} at step {i}")
+        return recs
+
+    def _poll_min(self, ep: str, d: spec.Deploy, submitted: float, stale: set[str],
+                  jids: list[str]) -> tuple[dict, dict, str | None]:
+        """Poll every job until all are done (jids may grow by one spread worker). Returns
+        (pods by id, job id -> (final status, done time), failure or None)."""
+        watch, seen, finals = _Watch(self, d, False), {}, {}
+        clocks, spread, failure = {"live": None, "throttled": None}, False, None
+        while len(finals) < len(jids):
+            self.sleep(POLL_S)
+            seen |= {k: v for k, v in self.rp.pods(ep).items() if k not in stale}
+            for j in jids:
+                if j not in finals and (st := self.rp.status(ep, j)).get("status") in DONE:
+                    finals[j] = (st, self.now())
+            watch(seen, finals[jids[0]][0] if jids[0] in finals else self.rp.status(ep, jids[0]))
+            if d.spread_from and not spread and self._all_on_holders(seen, len(jids), d.spread_from):
+                spread = True
+                self.rp.set_workers(ep, len(jids) + 1, len(jids) + 1)
+                jids.append(self.rp.submit(ep, {"hold_s": d.hold_s}))
+                self._event("spread_extra_worker", workers=len(jids))
+            t = self.now()
+            self._tick(clocks, t, seen, self.rp.workers(ep))
+            failure = self._failure(t, submitted, clocks, d.timeout_s)
+            if failure:
+                for j in (j for j in jids if j not in finals):
+                    self.rp.cancel(ep, j)
+                    finals[j] = ({**self.rp.status(ep, j), "id": j, "status": "CANCELLED"}, t)
+        return seen, finals, failure
+
+    def _min_records(self, i: int, d: spec.Deploy, prev: list[dict], submitted: float, jids: list[str],
+                     seen: dict, finals: dict, failure: str | None) -> list[dict]:
+        holders = self._busy_machines(d.spread_from) if d.spread_from else set()
+        prev_pods = {r["pod_id"] for r in prev if r.get("pod_id")}
+        recs, used = [], set()
+        for k, j in enumerate(jids):
+            st, done_t = finals[j]
+            wid = st.get("workerId") or ""
+            used.add(wid)
+            rec = phases.load_record(submitted=submitted, status={"id": j, **st}, pod=seen.get(wid) or {},
+                                     done_seen=done_t, no_worker=failure == "no_worker")
+            job_failure = failure or (None if st.get("status") == "COMPLETED" else f"job_{str(st.get('status')).lower()}")
+            rec |= {"role": d.role, "step": i, "hold_s": d.hold_s, "failure": job_failure, "attempt": 1,
+                    "job_index": k, "workers_min": len(jids),
+                    "resumed": bool(rec["pod_reused"] or rec["pod_id"] in prev_pods),
+                    "same_machine_as_prev": None, "co_landed": None, "fresh_machine": None,
+                    # the peer proof: a worker NOT on a machine assigned the model had to pull it
+                    "same_machine_as_holder": (rec["machine_id"] in holders) if holders and rec["machine_id"] else None}
+            recs.append(self._emit(rec))
+        for pid, p in seen.items():
+            if pid not in used:   # a worker that took no job (e.g. still staging when the jobs ended)
+                self._emit({"kind": "pod_only", "step": i, "pod_id": pid, "machine_id": p.get("machineId"),
+                            "same_machine_as_holder": p.get("machineId") in holders if holders else None,
+                            "pod_created_utc": phases.iso(phases.epoch(p.get("createdAt"))),
+                            "pod_last_started_utc": phases.iso(phases.epoch(p.get("lastStartedAt")))})
+        return recs
+
+    def _all_on_holders(self, seen: dict[str, dict], n: int, tag: str) -> bool:
+        machines = [p["machineId"] for p in seen.values() if p.get("machineId")]
+        return len(machines) >= n and set(machines) <= self._busy_machines(tag)
 
     def _poll(self, ep: str, jid: str, submitted: float, stale: set[str],
               watch: Callable[[dict, dict], str | None],

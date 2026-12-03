@@ -151,6 +151,8 @@ class FakeRunpod:
         self.machines = list(machines)
         self.extra_machine = None
         self.workers_max = 0
+        self.workers_min = 0
+        self.min_calls = []
         self.jobs, self.pods_, self.deleted, self.created = {}, {}, [], []
         self.n = 0
 
@@ -170,6 +172,11 @@ class FakeRunpod:
         if n == 0:
             for p in self.pods_.values():
                 p["desiredStatus"] = "EXITED"
+
+    def set_workers(self, ep, min_n, max_n):
+        self.workers_min = min_n
+        self.min_calls.append((ep, min_n, max_n))
+        self.set_workers_max(ep, max_n)
 
     def submit(self, ep, payload):
         self.n += 1
@@ -206,7 +213,7 @@ class FakeRunpod:
                 j["status"] = "COMPLETED"
         for j in self.jobs.values():   # idle timeout removes the worker after its job
             done_t = j["t"] + self.place_after + self.run_s
-            if j["status"] == "COMPLETED" and self.clock.now() >= done_t + spec.IDLE_TIMEOUT_S:
+            if j["status"] == "COMPLETED" and not self.workers_min and self.clock.now() >= done_t + spec.IDLE_TIMEOUT_S:
                 self.pods_[j["pod"]]["desiredStatus"] = "EXITED"
 
     def status(self, ep, jid):
@@ -899,3 +906,83 @@ def test_report_join_table_shows_s4_peer_attempts_and_whether_the_machine_was_fr
     cols = [c.strip() for c in header.strip("|").split("|")]
     rows = [[c.strip() for c in line.strip("|").split("|")] for line in lines if line.startswith("| S4 peer1")]
     assert [(r[cols.index("attempt")], r[cols.index("fresh_machine")]) for r in rows] == [("1", "False"), ("2", "True")]
+
+
+# ------------------------------------------------- S4L: LAN-direct peer proof (TX-3, 12-03)
+H4L, D4L = "S4Lhome:m/a", "S4Ldone:m/a"
+
+
+def test_s4lan_holder_stays_up_until_the_peer_endpoint_is_done():
+    holder, peer = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
+    assert _kinds(holder) == ["Deploy", "Await", "Teardown"] and holder.steps[1].tag == D4L
+    seed = holder.deploys[0]
+    assert (seed.role, seed.pin, seed.workers_min) == ("seed", H4L, 1)
+    assert _kinds(peer) == ["Await", "Deploy", "Signal"] and peer.steps[0].tag == H4L and peer.steps[2].tag == D4L
+    d = peer.deploys[0]
+    assert (d.workers_min, d.spread_from) == (spec.S4L_SPREAD_WORKERS, H4L)
+    assert d.hold_s <= spec.JOB_TIMEOUT_S - spec.JOB_TIMEOUT_MARGIN_S
+
+
+def test_s4lan_holder_worker_is_not_removed_by_idle_timeout_while_it_waits():
+    holder, _ = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
+    clock, lines = FakeClock(), []
+    rp = FakeRunpod(clock, machines=("mH",))
+    drv = _driver(clock, rp, lines, {}, {})
+    seen_live = []
+    orig = drv._await
+
+    def await_and_look(tag):
+        clock.sleep(300)   # the peer endpoint is pulling meanwhile
+        seen_live.append([p["desiredStatus"] for p in rp.pods("ep1").values()])
+        drv._set(tag)
+        orig(tag)
+    drv._await = await_and_look
+    result = drv.run(holder)
+    assert result.ok and seen_live == [["RUNNING"]]
+    assert rp.min_calls[0] == ("ep1", 1, 1) and rp.min_calls[-1] == ("ep1", 0, 0)
+    assert rp.deleted == ["ep1"]
+
+
+def _s4l_peer(machines):
+    _, peer = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
+    clock, signals, busy, lines = FakeClock(), _set(H4L), {H4L: {"hpod": "mH"}}, []
+    rp = FakeRunpod(clock, machines=machines)
+    result = _driver(clock, rp, lines, signals, busy).run(peer)
+    return rp, lines, result, signals
+
+
+def test_s4lan_peer_runs_two_workers_and_marks_the_one_off_the_holder():
+    rp, lines, result, signals = _s4l_peer(("mH", "mA"))
+    loads = [r for r in lines if r["kind"] == "load"]
+    assert result.ok and signals[D4L].is_set()
+    assert [(r["machine_id"], r["same_machine_as_holder"], r["workers_min"]) for r in loads] == [
+        ("mH", True, 2), ("mA", False, 2)]
+    assert rp.min_calls[0] == ("ep1", 2, 2) and rp.min_calls[-1] == ("ep1", 0, 0) and rp.deleted == ["ep1"]
+    assert not any(r.get("event") == "spread_extra_worker" for r in lines)
+
+
+def test_s4lan_peer_adds_one_worker_once_when_both_land_on_the_holder():
+    rp, lines, result, _ = _s4l_peer(("mH", "mH", "mB"))
+    loads = [r for r in lines if r["kind"] == "load"]
+    assert result.ok
+    assert [(r["machine_id"], r["same_machine_as_holder"]) for r in loads] == [
+        ("mH", True), ("mH", True), ("mB", False)]
+    assert ("ep1", 3, 3) in rp.min_calls and rp.min_calls[-1] == ("ep1", 0, 0)
+    assert sum(r.get("event") == "spread_extra_worker" for r in lines) == 1
+
+
+def test_s4lan_peer_with_no_worker_stops_sets_min_zero_and_still_signals_done():
+    _, peer = spec.s4lan(dc="US-TX-3", gpu="4090l40s", model="m/a")
+    clock, signals, lines = FakeClock(), _set(H4L), []
+    rp = FakeRunpod(clock, never_place=True)
+    result = _driver(clock, rp, lines, signals, {H4L: {"hpod": "mH"}}).run(peer)
+    assert not result.ok and "no_worker" in result.reason
+    assert signals[D4L].is_set()   # the holder must not idle on min 1 until its await times out
+    assert rp.min_calls[-1] == ("ep1", 0, 0) and rp.deleted == ["ep1"]
+    assert all(j["status"] == "CANCELLED" for j in rp.jobs.values())
+
+
+def test_tx3_pool_offers_4090_and_l40s_only():
+    body = LiveClient(rp=object())._body("n", spec.s1(dc="US-TX-3", gpu="4090l40s", model="m/a"))
+    assert body["gpu"]["pools"] == ["ADA_24", "ADA_48_PRO"]
+    assert "NVIDIA L40" in body["gpu"]["excludedTypes"]

@@ -74,6 +74,7 @@ def _smoke(args) -> int:
         except Exception as e:   # noqa: BLE001 - S8 refs are expected to fail; print and go on
             print(f"REJECTED {_key(s)} {s.model}: {e}")
             continue
+        live.set_workers(made["id"], 0, 0)   # $0 check of the workers PATCH that min-worker arms rely on
         live.delete(made["id"])
         print(f"ok {_key(s)} ep={made['id']} ref={made['model_ref']}")
     return _leftovers(args)
@@ -143,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--dc", required=True)
         sp.add_argument("--gpu", required=True, choices=sorted(spec.GPUS))
         which = sp.add_mutually_exclusive_group()
-        which.add_argument("--window", type=int, choices=(1, 2), help="full matrix window")
+        which.add_argument("--window", type=int, choices=(1, 2, 3), help="matrix window (3: S4L LAN peer proof)")
         which.add_argument("--control", action="store_true", help="LRU-off control DC: S2 + S9")
         sp.add_argument("--only", help="comma list of scenario keys, e.g. S2gap600,S9")
         if name == "run":

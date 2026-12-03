@@ -33,6 +33,11 @@ S4_HOLD_S = JOB_TIMEOUT_S - JOB_TIMEOUT_MARGIN_S
 # 11-25 MO-1: all 3 peers landed on the holder's machine (a local copy, not a peer pull). Placement
 # ignores the cache, so a peer placed on a machine that holds the model is aborted and redeployed
 S4_AVOID_TRIES = 3
+# S4L peer endpoint: one worker expected on the holder's machine (model affinity), one spread off it
+S4L_SPREAD_WORKERS = 2
+# S4L: the peer endpoint's jobs hold their workers this long, so the worker on the holder's machine (cached,
+# up first) is still busy when the second job is queued and that job waits for the off-holder worker
+S4L_PEER_HOLD_S = JOB_TIMEOUT_S - JOB_TIMEOUT_MARGIN_S
 # S5+: after the first cold pull lands on the seed's machine, the others get this long before warm deploys
 S5_WARM_DELAY_S = 30
 # the customer path cannot pin a machine, so cold pulls and the warm measure redeploy until they land on
@@ -55,19 +60,30 @@ def dc_prefix(dc: str) -> str:
 @dataclass(frozen=True)
 class Gpu:
     pool: str
-    usd_per_h: float           # serverless price from GET /v2/catalog/gpus, 2026-11-21
+    usd_per_h: float           # serverless price from GET /v2/catalog/gpus, 2026-11-21 (the dearest pool's)
     excluded: tuple[str, ...] = ()
+    extra_pools: tuple[str, ...] = ()
+
+    @property
+    def pools(self) -> list[str]:
+        return [self.pool, *self.extra_pools]
+
+
+_L40S_SIBLINGS = ("NVIDIA L40", "NVIDIA RTX 6000 Ada Generation",
+                  "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 2g.48gb")
 
 
 # narrow pools only: one GPU type per scenario keeps placement a constant, not a variable
 GPUS = {
     "a40": Gpu("AMPERE_48", 1.22),
-    "l40s": Gpu("ADA_48_PRO", 1.89, ("NVIDIA L40", "NVIDIA RTX 6000 Ada Generation",
-                                     "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 2g.48gb")),
+    "l40s": Gpu("ADA_48_PRO", 1.89, _L40S_SIBLINGS),
     "4090": Gpu("ADA_24", 1.34),
     "a100": Gpu("AMPERE_80", 2.99),
     "h100": Gpu("ADA_80_PRO", 5.89),
     "l4": Gpu("AMPERE_24", 0.75),
+    # US-TX-3 serverless: 4090 + L40S machines (11-16 probe placed on br-tx-4090 hosts; 11-22 l40s placed,
+    # 4090-only got no worker). Both types widen placement; the GPU type is not what a peer test measures
+    "4090l40s": Gpu("ADA_24", 1.89, _L40S_SIBLINGS, extra_pools=("ADA_48_PRO",)),
 }
 
 
@@ -89,12 +105,18 @@ class Deploy:
     # S4: the inverse of co_land: a load placed on a machine recorded under this tag is aborted and
     # redeployed (up to `tries`); with pin set to the same tag, an accepted load claims its machine too
     avoid: str | None = None
+    # >0: the endpoint runs this many workers (workersMin = workersMax = n) and gets n jobs, so every
+    # worker reports its staged copy. Min workers stay up after their jobs until a Teardown (set to 0)
+    workers_min: int = 0
+    # with workers_min: if every placed worker lands on a machine recorded under this tag (placement
+    # favours a machine assigned the model), add one more worker and job, once
+    spread_from: str | None = None
     timeout_s: int = ROUND_TIMEOUT_S
 
 
 @dataclass(frozen=True)
 class Teardown:
-    """workersMax 0, then wait until no pod is live (the copy's last pod has left)."""
+    """workersMin and workersMax 0, then wait until no pod is live (the copy's last pod has left)."""
 
 
 @dataclass(frozen=True)
@@ -256,3 +278,18 @@ def s5(*, dc: str, gpu: str, cold: list[str], warm: str | None = None) -> list[S
                                            timeout_s=S5_ROUND_TIMEOUT_S)))
              for n, m in enumerate(cold, 1)]
     return [warm_sc, *colds]
+
+
+def s4lan(*, dc: str, gpu: str, model: str) -> list[Scenario]:
+    """LAN-direct peer proof (12-03, TX-3 pilot hosts). The holder pulls the model on a min-1 endpoint and
+    STAYS UP (graphql unassigns the model when its last pod ends unless LRU covers the DC). Once its copy is
+    staged, a second endpoint runs workersMin 2: placement puts one worker on the holder's machine, worker
+    spread moves the other off it, and that one pulls from the holder. Both endpoints come down after the
+    peer endpoint's jobs end. Host logs say lan or nebula per blob."""
+    home, done = f"S4Lhome:{model}", f"S4Ldone:{model}"
+    holder = Scenario("S4L", "holder", dc, gpu, model,
+                      (Deploy("seed", READY_HOLD_S, pin=home, workers_min=1), Await(done), Teardown()))
+    peer = Scenario("S4L", "peer", dc, gpu, model,
+                    (Await(home), Deploy("measure", S4L_PEER_HOLD_S, workers_min=S4L_SPREAD_WORKERS,
+                                         spread_from=home), Signal(done)))
+    return [holder, peer]

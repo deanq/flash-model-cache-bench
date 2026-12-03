@@ -30,7 +30,7 @@ class LiveClient:
 
     def _body(self, name: str, sc: spec.Scenario) -> dict:
         gpu = spec.GPUS[sc.gpu]
-        pools = {"pools": [gpu.pool], **({"excludedTypes": list(gpu.excluded)} if gpu.excluded else {})}
+        pools = {"pools": gpu.pools, **({"excludedTypes": list(gpu.excluded)} if gpu.excluded else {})}
         return {"name": name, "type": "QUEUE", "image": "python:3.12-slim",
                 "entrypoint": ["/bin/bash", "-c"],
                 "cmd": ['pip install -q --no-cache-dir --root-user-action=ignore runpod && exec python -u -c "$PROBE_SRC"'],
@@ -65,6 +65,14 @@ class LiveClient:
 
     def set_workers_max(self, ep: str, n: int) -> None:
         self.rp.set_workers_max(ep, n)
+
+    def set_workers(self, ep: str, min_n: int, max_n: int) -> None:
+        """REST v2 partial update of the workers block only (min and max in one call: min > max is invalid)."""
+        url = f"{REST_V2}/serverless/{ep}"
+        current = self.rp._http.get(url)
+        _raise_for(current, f"read endpoint {ep}")
+        workers = {**(current.json().get("workers") or {}), "min": min_n, "max": max_n}
+        _raise_for(self.rp._http.patch(url, json={"workers": workers}), f"set workers {min_n}/{max_n} on {ep}")
 
     def submit(self, ep: str, payload: dict) -> str:
         return self.rp.run(ep, payload)

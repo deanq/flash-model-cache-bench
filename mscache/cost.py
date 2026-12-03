@@ -30,8 +30,11 @@ class Estimate:
     wall_s: float
 
 
-def _per_load_s(d: spec.Deploy, staging_s: float) -> float:
-    return staging_s + HANDLER_START_S + d.hold_s + spec.IDLE_TIMEOUT_S
+def _per_load_s(d: spec.Deploy, staging_s: float, *, worst: bool = False) -> float:
+    """Billed seconds; a min-workers deploy bills every worker (S4L peer: worst adds the spread worker).
+    Not counted: a min worker idling in a later Await (S4L holder), which the quote adds by hand."""
+    workers = max(1, d.workers_min) + (1 if worst and d.spread_from else 0)
+    return workers * (staging_s + HANDLER_START_S + d.hold_s + spec.IDLE_TIMEOUT_S)
 
 
 def estimate(sc: spec.Scenario, *, size_gb: float) -> Estimate:
@@ -41,7 +44,7 @@ def estimate(sc: spec.Scenario, *, size_gb: float) -> Estimate:
     likely = worst = 0.0
     for i, d in enumerate(sc.deploys):
         likely += _per_load_s(d, cold_s if i == 0 else CACHED_STAGING_S)
-        worst += _per_load_s(d, worst_cold_s)
+        worst += _per_load_s(d, worst_cold_s, worst=True)
     # S3: billed from placement to the cut; the redeploy after it is costed as a cold load above
     cut = sum(s.after_s + INTERRUPT_PLACE_S for s in sc.steps if isinstance(s, spec.Interrupt))
     aborted = sum(d.tries - 1 for d in sc.deploys)
