@@ -1031,3 +1031,17 @@ def test_s4lan_spread_ignores_a_jobless_pod_off_the_copy_machines():
     assert result.ok
     assert [r["machine_id"] for r in loads] == ["mH", "mH", "mB"]
     assert sum(r.get("event") == "spread_extra_worker" for r in lines) == 1
+
+
+# 12-03 Dean via DQ: MO-1 has no LAN listener, so S4L repeats run in TX-3 and MTL only, one fresh model
+# per batch (serial), sizes and shard layouts spread so LAN-direct can be read against blob size and count
+def test_s4lan_repeats_skip_mo1_and_run_fresh_models_serially():
+    assert plan.matrix("US-MO-1", "l40s", window=3) == []
+    for dc in ("US-TX-3", "CA-MTL-1"):
+        [lane] = plan.matrix(dc, "h100", window=3)
+        models = [b[0].model for b in lane]
+        assert models == list(plan.M["S4L"]) and len(set(models)) == len(models) >= 3
+        assert all([s.arm for s in b] == ["holder", "peer"] for b in lane)
+    used = {"tiiuae/Falcon3-7B-Base", "ibm-granite/granite-3.1-8b-base"}   # cached in TX-3/MTL/MO-1
+    assert not used & set(plan.M["S4L"])
+    assert all(m in plan.SIZE_GB for m in plan.M["S4L"])

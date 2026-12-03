@@ -43,7 +43,10 @@ SIZE_GB = {"allenai/OLMo-2-1124-13B-Instruct": 27.4,
            "ibm-granite/granite-34b-code-instruct-8k": 67.4,   # 2026-12-01
            "ibm-granite/granite-34b-code-base-8k": 67.4,
            "tiiuae/Falcon3-7B-Base": 14.9,   # 2026-12-03: 4 safetensors shards, bf3d7ed5
-           "ibm-granite/granite-3.1-8b-base": 16.3}   # 2026-12-03: 4 shards, 39975ba9
+           "ibm-granite/granite-3.1-8b-base": 16.3,   # 2026-12-03: 4 shards, 39975ba9
+           "stabilityai/stablelm-3b-4e1t": 5.6,   # 2026-12-03: 1 safetensors blob, fa4a6a92
+           "ibm-granite/granite-8b-code-base-4k": 16.1,   # 2026-12-03: 4 shards, d21e874b
+           "ibm-granite/granite-20b-code-base-8k": 40.1}   # 2026-12-03: 9 shards, 8bbfb1d3
 FAILURE_SIZE_GB = 1.0      # S8 loads fail before (or instead of) a pull
 PILOT_S2 = (("allenai/OLMo-2-1124-13B-Instruct", 60), ("tiiuae/Falcon3-10B-Instruct", 600))
 PILOT_S9 = "ibm-granite/granite-3.3-8b-instruct"
@@ -68,15 +71,19 @@ M = {"S1": "Qwen/Qwen1.5-32B-Chat",
             "default": "01-ai/Yi-1.5-34B-Chat"},
      # 11-25: the 11-22/11-25 cold set (Qwen1.5-72B-Chat, Smaug-72B, Qwen2.5-72B) is now cached by LRU on
      # MTL and MO-1 machines, so a rerun there would not be cold; this set is new to every DC
-     # 12-03 LAN-direct proof in TX-3: ~15 GB multi-blob (P2P: TX-3 host disk unverified, keep it small),
-     # ungated, little used (3.5k downloads), never in any run or the SDK waves
-     "S4L": "ibm-granite/granite-3.1-8b-base",
+     # 12-03 S4L repeats (TX-3, MTL; one per serial batch): never in any run or the SDK waves, ungated, little
+     # downloaded (a popular model may sit in the DC from other customers). Spread by blob size and count:
+     # 5.6 GB x 1 blob, 16.1 GB x 4, 40.1 GB x 9. Already cached, never reuse for S4L: tiiuae/Falcon3-7B-Base
+     # (TX-3, MTL, MO-1), ibm-granite/granite-3.1-8b-base (MO-1)
+     "S4L": ("stabilityai/stablelm-3b-4e1t", "ibm-granite/granite-8b-code-base-4k",
+             "ibm-granite/granite-20b-code-base-8k"),
      "S5_cold": ("Qwen/Qwen2.5-72B-Instruct", "Qwen/Qwen2-72B-Instruct", "Qwen/Qwen2.5-Math-72B-Instruct"),
      "S5_warm": "allenai/OLMo-2-0325-32B-Instruct",
      "S8_gated": "meta-llama/Llama-3.1-8B",
      "S8_badrev": "allenai/OLMo-2-0425-1B-Instruct:" + "0" * 40}
 LRU_DCS = ("CA-MTL-1", "EU-SE-1", "US-NC-1", "US-TX-3", "US-MO-1")
 PEER_LIVE = frozenset({"US-TX-3", "CA-MTL-1", "US-MO-1"})   # S4/S5 run only here
+S4L_DCS = frozenset({"US-TX-3", "CA-MTL-1"})   # 12-03: MO-1 hosts have no LAN listener (public LAN source)
 CONTROL_DCS = ("EUR-IS-2", "US-NE-1")                       # LRU off; main Mac's pick, fallback
 
 Batch = list[spec.Scenario]
@@ -123,9 +130,10 @@ def _contention(dc: str, gpu: str) -> Lane:
 
 def matrix(dc: str, gpu: str, *, window: int) -> list[Lane]:
     """Window 1: S2 60-min arm beside the serial core. Window 2: S4/S5 (peer-live DCs) and S8 (CA-MTL-1).
-    Window 3: the S4L LAN-direct peer proof alone (holder + spread peer endpoint, in parallel)."""
+    Window 3: the S4L LAN-direct peer proof alone (holder + spread peer endpoint in parallel), one serial
+    batch per model."""
     if window == 3:
-        return [[spec.s4lan(dc=dc, gpu=gpu, model=M["S4L"])]] if dc in PEER_LIVE else []
+        return [[spec.s4lan(dc=dc, gpu=gpu, model=m) for m in M["S4L"]]] if dc in S4L_DCS else []
     if window == 1:
         return [[[spec.s2(dc=dc, gpu=gpu, model=M["S2"][3600], gap_s=3600)]], _core(dc, gpu)]
     lanes: list[Lane] = [_contention(dc, gpu)] if dc in PEER_LIVE else []
