@@ -1115,3 +1115,40 @@ def test_report_staging_stats_skip_repeat_jobs_and_copies_staged_elsewhere():
     assert "staging_s (excl. ai-api floor): median 24s, worst 24s" in text
     header = next(line for line in text.splitlines() if line.startswith("| scenario"))
     assert "copy_staged_by" in header and "| xpod |" in text
+
+
+# 12-03 DD: CA-MTL-1 10.2.6 (178 machines, every customer holder) is A40 + RTX A5000 only; H100 sits on
+# 10.2.10/.11, so H100 runs only ever measured the cross-/24 block. Pools carry other types: exclude them
+def test_a40a5000_requests_only_a40_and_a5000():
+    body = LiveClient(rp=object())._body("n", spec.s1(dc="CA-MTL-1", gpu="a40a5000", model="m/a"))
+    assert body["gpu"]["pools"] == ["AMPERE_48", "AMPERE_24"]
+    assert set(body["gpu"]["excludedTypes"]) == {"NVIDIA RTX A6000", "NVIDIA GeForce RTX 3090", "NVIDIA L4",
+                                                "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb"}
+
+
+def test_s4peer_only_runs_workers_on_one_endpoint_with_no_holder_of_its_own():
+    sc = spec.s4peer_only(dc="CA-MTL-1", gpu="a40a5000", model="m/a:abc")
+    assert _kinds(sc) == ["Deploy", "Teardown"]
+    d = sc.deploys[0]
+    assert (d.role, d.workers_min, d.spread_from) == ("measure", spec.S4X_WORKERS, None)
+    assert d.hold_s <= spec.JOB_TIMEOUT_S - spec.JOB_TIMEOUT_MARGIN_S
+    clock, lines = FakeClock(), []
+    rp = FakeRunpod(clock, machines=("m1", "m2", "m3"))
+    result = _driver(clock, rp, lines, {}, {}).run(sc)
+    loads = [r for r in lines if r["kind"] == "load"]
+    assert result.ok and [r["machine_id"] for r in loads] == ["m1", "m2", "m3"]
+    assert rp.min_calls[0] == ("ep1", 3, 3) and rp.min_calls[-1] == ("ep1", 0, 0) and rp.deleted == ["ep1"]
+
+
+# 12-03 DD picks (7 d of daemon logs, absent in the DC, ungated, revisions pinned): window 4
+def test_window4_runs_dd_picks_pinned_tx3_fresh_and_ca_fresh_then_peer_only():
+    assert plan.matrix("US-MO-1", "l40s", window=4) == []
+    [tx3] = plan.matrix("US-TX-3", "4090l40s", window=4)
+    assert [[(s.sid, s.arm) for s in b] for b in tx3] == [[("S4L", "holder"), ("S4L", "peer")]] * 2
+    [ca] = plan.matrix("CA-MTL-1", "a40a5000", window=4)
+    assert [b[0].sid for b in ca] == ["S4L", "S4L", "S4X", "S4X"]
+    models = {s.model for lane in (tx3, ca) for b in lane for s in b}
+    assert all(":" in m and len(m.split(":")[1]) == 40 for m in models)
+    assert all(m in plan.SIZE_GB for m in models)
+    names = [s.endpoint_name("12031900") for lane in (tx3, ca) for b in lane for s in b]
+    assert len(set(names)) == len(names) and all(len(n) <= 60 for n in names)

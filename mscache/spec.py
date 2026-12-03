@@ -100,6 +100,11 @@ GPUS = {
     # US-TX-3 serverless: 4090 + L40S machines (11-16 probe placed on br-tx-4090 hosts; 11-22 l40s placed,
     # 4090-only got no worker). Both types widen placement; the GPU type is not what a peer test measures
     "4090l40s": Gpu("ADA_24", 1.89, _L40S_SIBLINGS, extra_pools=("ADA_48_PRO",)),
+    # CA-MTL-1 12-03 (DD): 10.2.6, the /24 of every customer holder, is A40 + RTX A5000 only (H100 is on
+    # 10.2.10/.11 and cross-/24 peer pulls are dropped). Both pools carry other types: excluded
+    "a40a5000": Gpu("AMPERE_48", 1.22, ("NVIDIA RTX A6000", "NVIDIA GeForce RTX 3090", "NVIDIA L4",
+                                        "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb"),
+                    extra_pools=("AMPERE_24",)),
 }
 
 
@@ -324,3 +329,15 @@ def s4lan(*, dc: str, gpu: str, model: str) -> list[Scenario]:
                     (Await(home), Deploy("measure", S4L_PEER_HOLD_S, workers_min=S4L_SPREAD_WORKERS,
                                          spread_from=home), Signal(done)), tag)
     return [holder, peer]
+
+
+S4X_WORKERS = 3   # more workers, better odds one lands off the customer holders' machines
+
+
+def s4peer_only(*, dc: str, gpu: str, model: str) -> Scenario:
+    """Peer pull from a real customer holder (CA-MTL-1 12-03): a model customers already hold on the DC's
+    big /24, no holder of our own. One endpoint runs S4X_WORKERS workers with one job each; placement may
+    put them on holder machines (local copy), so the host-log join decides which ones pulled from a peer."""
+    tag = hashlib.sha1(model.encode()).hexdigest()[:6]
+    return Scenario("S4X", "peer", dc, gpu, model,
+                    (Deploy("measure", S4L_PEER_HOLD_S, workers_min=S4X_WORKERS), Teardown()), tag)

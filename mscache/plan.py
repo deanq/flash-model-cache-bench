@@ -46,7 +46,13 @@ SIZE_GB = {"allenai/OLMo-2-1124-13B-Instruct": 27.4,
            "ibm-granite/granite-3.1-8b-base": 16.3,   # 2026-12-03: 4 shards, 39975ba9
            "stabilityai/stablelm-3b-4e1t": 5.6,   # 2026-12-03: 1 safetensors blob, fa4a6a92
            "ibm-granite/granite-8b-code-base-4k": 16.1,   # 2026-12-03: 4 shards, d21e874b
-           "ibm-granite/granite-20b-code-base-8k": 40.1}   # 2026-12-03: 9 shards, 8bbfb1d3
+           "ibm-granite/granite-20b-code-base-8k": 40.1,
+           # 12-03 DD picks, pinned (HF API sizes, all files)
+           "Qwen/Qwen3.5-9B:c202236235762e1c871ad0ccb60c8ee5ba337b9a": 19.3,
+           "Qwen/Qwen-Image-2512:25468b98e3276ca6700de15c6628e51b7de54a26": 57.7,
+           "vllm-sr/d3-flash:67e03e1bc157961c582ee7c6a35d9b15fada3dec": 16.8,
+           "fishaudio/drama-3:78e5ab79e49aa9a25abe8799eff2c4d73a1c3216": 41.5,
+           "Qwen/Qwen3-14B-AWQ:31c69efc29464b6bb0aee1398b5a7b50a99340c3": 10.0}   # 2026-12-03: 9 shards, 8bbfb1d3
 FAILURE_SIZE_GB = 1.0      # S8 loads fail before (or instead of) a pull
 PILOT_S2 = (("allenai/OLMo-2-1124-13B-Instruct", 60), ("tiiuae/Falcon3-10B-Instruct", 600))
 PILOT_S9 = "ibm-granite/granite-3.3-8b-instruct"
@@ -77,6 +83,14 @@ M = {"S1": "Qwen/Qwen1.5-32B-Chat",
      # (TX-3, MTL, MO-1), ibm-granite/granite-3.1-8b-base (MO-1)
      "S4L": ("stabilityai/stablelm-3b-4e1t", "ibm-granite/granite-8b-code-base-4k",
              "ibm-granite/granite-20b-code-base-8k"),
+     # 12-03 DD picks (7 d prod daemon logs: absent in the DC, ungated, customer-used; revisions pinned).
+     # S4X = peer-only on a model customer holders keep on CA 10.2.6 (HEAD revision at pick time)
+     "W4": {"US-TX-3": {"S4L": ("Qwen/Qwen3.5-9B:c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+                                "Qwen/Qwen-Image-2512:25468b98e3276ca6700de15c6628e51b7de54a26"), "S4X": ()},
+            "CA-MTL-1": {"S4L": ("vllm-sr/d3-flash:67e03e1bc157961c582ee7c6a35d9b15fada3dec",
+                                 "fishaudio/drama-3:78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"),
+                         "S4X": ("Qwen/Qwen3.5-9B:c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+                                 "Qwen/Qwen3-14B-AWQ:31c69efc29464b6bb0aee1398b5a7b50a99340c3")}},
      "S5_cold": ("Qwen/Qwen2.5-72B-Instruct", "Qwen/Qwen2-72B-Instruct", "Qwen/Qwen2.5-Math-72B-Instruct"),
      "S5_warm": "allenai/OLMo-2-0325-32B-Instruct",
      "S8_gated": "meta-llama/Llama-3.1-8B",
@@ -132,6 +146,12 @@ def matrix(dc: str, gpu: str, *, window: int) -> list[Lane]:
     """Window 1: S2 60-min arm beside the serial core. Window 2: S4/S5 (peer-live DCs) and S8 (CA-MTL-1).
     Window 3: the S4L LAN-direct peer proof alone (holder + spread peer endpoint in parallel), one serial
     batch per model."""
+    if window == 4:
+        w4 = M["W4"].get(dc)
+        if not w4:
+            return []
+        return [[spec.s4lan(dc=dc, gpu=gpu, model=m) for m in w4["S4L"]]
+                + [[spec.s4peer_only(dc=dc, gpu=gpu, model=m)] for m in w4["S4X"]]]
     if window == 3:
         return [[spec.s4lan(dc=dc, gpu=gpu, model=m) for m in M["S4L"]]] if dc in S4L_DCS else []
     if window == 1:

@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--dc", required=True)
         sp.add_argument("--gpu", required=True, choices=sorted(spec.GPUS))
         which = sp.add_mutually_exclusive_group()
-        which.add_argument("--window", type=int, choices=(1, 2, 3), help="matrix window (3: S4L LAN peer proof)")
+        which.add_argument("--window", type=int, choices=(1, 2, 3, 4), help="matrix window (3: S4L LAN peer proof; 4: DD picks + CA peer-only)")
         which.add_argument("--control", action="store_true", help="LRU-off control DC: S2 + S9")
         sp.add_argument("--only", help="comma list of scenario keys or HF models, e.g. S2gap600,S9")
         if name == "run":
