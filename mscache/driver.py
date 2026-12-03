@@ -395,12 +395,14 @@ class Driver:
                     "resumed": bool(rec["pod_reused"] or rec["pod_id"] in prev_pods),
                     "same_machine_as_prev": None, "co_landed": None, "fresh_machine": None,
                     # the peer proof: a worker NOT on a machine assigned the model had to pull it
-                    "same_machine_as_holder": (rec["machine_id"] in holders) if holders and rec["machine_id"] else None}
+                    "same_machine_as_holder": (rec["machine_id"] in holders) if holders and rec["machine_id"] else None,
+                    "on_pilot": spec.on_pilot(self._sc.dc, rec["machine_id"])}
             recs.append(self._emit(rec))
         for pid, p in seen.items():
             if pid not in used:   # a worker that took no job (e.g. still staging when the jobs ended)
                 self._emit({"kind": "pod_only", "step": i, "pod_id": pid, "machine_id": p.get("machineId"),
                             "same_machine_as_holder": p.get("machineId") in holders if holders else None,
+                            "on_pilot": spec.on_pilot(self._sc.dc, p.get("machineId")),
                             "pod_created_utc": phases.iso(phases.epoch(p.get("createdAt"))),
                             "pod_last_started_utc": phases.iso(phases.epoch(p.get("lastStartedAt")))})
         return recs

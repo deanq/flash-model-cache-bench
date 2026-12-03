@@ -986,3 +986,11 @@ def test_tx3_pool_offers_4090_and_l40s_only():
     body = LiveClient(rp=object())._body("n", spec.s1(dc="US-TX-3", gpu="4090l40s", model="m/a"))
     assert body["gpu"]["pools"] == ["ADA_24", "ADA_48_PRO"]
     assert "NVIDIA L40" in body["gpu"]["excludedTypes"]
+
+
+def test_s4lan_records_whether_each_worker_sits_on_a_peer_direct_pilot_host():
+    rp, lines, result, _ = _s4l_peer(("7vmo7zjgbayu", "klaj0h4h6kp4"))
+    loads = [r for r in lines if r["kind"] == "load"]
+    assert [r["on_pilot"] for r in loads] == [True, False]
+    assert len(spec.PEER_DIRECT_PILOT["US-TX-3"]) == 26
+    assert spec.on_pilot("CA-MTL-1", "7vmo7zjgbayu") is None and spec.on_pilot("US-TX-3", None) is None

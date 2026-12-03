@@ -33,6 +33,21 @@ S4_HOLD_S = JOB_TIMEOUT_S - JOB_TIMEOUT_MARGIN_S
 # 11-25 MO-1: all 3 peers landed on the holder's machine (a local copy, not a peer pull). Placement
 # ignores the cache, so a peer placed on a machine that holds the model is aborted and redeployed
 S4_AVOID_TRIES = 3
+# machines with modelstore_peer_direct on (12-03 14:36Z, from the main Mac). A worker elsewhere proves
+# nothing for LAN-direct: klaj0h4h6kp4 is a TX-3 host outside the pilot; wzxil4huommi silent 24 h on 12-03
+PEER_DIRECT_PILOT = {"US-TX-3": frozenset(
+    "05qzjj6m1fsj 0jyg8ayb8i7t 1iz12xsm03js 25e7vv8cmpt7 358f3ko027z4 4860e1ddw8zs 4mvlyoc5q63s 623znmsa5z2x "
+    "6ej1wzbcjdu7 6h5xl2ssmcae 6zjmttmbj7ep 7sfcf353x00b 7vmo7zjgbayu c12ndyqrhs58 cx4ypigzuuv6 eg6sjgyd3py4 "
+    "fwb8o4tcz9hl hyxm0zlqt334 ies3865j9c4m jhbq8ovdls0n kpctc9aclwu8 no11ekl9xe5x pewckdxli0pl rhtnut95583o "
+    "s1ftvgwynnss wzxil4huommi".split())}
+
+
+def on_pilot(dc: str, machine: str | None) -> bool | None:
+    """True/False for a placed machine in a DC with a peer-direct pilot; None otherwise."""
+    pilot = PEER_DIRECT_PILOT.get(dc)
+    return machine in pilot if pilot is not None and machine else None
+
+
 # S4L peer endpoint: one worker expected on the holder's machine (model affinity), one spread off it
 S4L_SPREAD_WORKERS = 2
 # S4L: the peer endpoint's jobs hold their workers this long, so the worker on the holder's machine (cached,
