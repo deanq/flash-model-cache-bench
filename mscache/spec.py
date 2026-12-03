@@ -5,6 +5,7 @@ Each Deploy step is one load (one record). Steps are data; mscache.driver execut
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -183,6 +184,7 @@ class Scenario:
     gpu: str
     model: str
     steps: tuple[Step, ...]
+    name_tag: str = ""   # set when one run deploys the same sid/arm more than once (S4L: one per model)
 
     def __post_init__(self):
         if self.gpu not in GPUS:
@@ -193,7 +195,8 @@ class Scenario:
     def endpoint_name(self, run_id: str, n: int = 0) -> str:
         """n > 0 names the n-th recreated endpoint of the scenario."""
         suffix = f"-{n}" if n else ""
-        return f"{dc_prefix(self.dc)}{self.sid.lower()}{self.arm}-{self.gpu}-{run_id}"[:60 - len(suffix)] + suffix
+        tag = f"-{self.name_tag}" if self.name_tag else ""
+        return f"{dc_prefix(self.dc)}{self.sid.lower()}{self.arm}-{self.gpu}{tag}-{run_id}"[:60 - len(suffix)] + suffix
 
     @property
     def deploys(self) -> list[Deploy]:
@@ -308,9 +311,10 @@ def s4lan(*, dc: str, gpu: str, model: str) -> list[Scenario]:
     spread moves the other off it, and that one pulls from the holder. Both endpoints come down after the
     peer endpoint's jobs end. Host logs say lan or nebula per blob."""
     home, done = f"S4Lhome:{model}", f"S4Ldone:{model}"
+    tag = hashlib.sha1(model.encode()).hexdigest()[:6]   # serial batches: one name per model
     holder = Scenario("S4L", "holder", dc, gpu, model,
-                      (Deploy("seed", READY_HOLD_S, pin=home, workers_min=1), Await(done), Teardown()))
+                      (Deploy("seed", READY_HOLD_S, pin=home, workers_min=1), Await(done), Teardown()), tag)
     peer = Scenario("S4L", "peer", dc, gpu, model,
                     (Await(home), Deploy("measure", S4L_PEER_HOLD_S, workers_min=S4L_SPREAD_WORKERS,
-                                         spread_from=home), Signal(done)))
+                                         spread_from=home), Signal(done)), tag)
     return [holder, peer]

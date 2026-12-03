@@ -1045,3 +1045,20 @@ def test_s4lan_repeats_skip_mo1_and_run_fresh_models_serially():
     used = {"tiiuae/Falcon3-7B-Base", "ibm-granite/granite-3.1-8b-base"}   # cached in TX-3/MTL/MO-1
     assert not used & set(plan.M["S4L"])
     assert all(m in plan.SIZE_GB for m in plan.M["S4L"])
+
+
+# 12-03 17:31Z: serial S4L batches in one run reused endpoint names; REST v2 rejected batch 2 with
+# "endpoint template names must be unique" (the deleted endpoint's template keeps the name)
+def test_s4lan_batches_of_one_run_get_distinct_endpoint_names():
+    [lane] = plan.matrix("US-TX-3", "4090l40s", window=3)
+    names = [s.endpoint_name("12031719") for b in lane for s in b]
+    assert len(set(names)) == len(names) and all(len(n) <= 60 for n in names)
+
+
+def test_only_selects_s4lan_batches_by_model():
+    import argparse
+    from mscache.__main__ import _lanes
+    keep = "ibm-granite/granite-8b-code-base-4k,ibm-granite/granite-20b-code-base-8k"
+    args = argparse.Namespace(dc="CA-MTL-1", gpu="h100", window=3, control=False, only=keep)
+    [lane] = _lanes(args)
+    assert [[s.model for s in b] for b in lane] == [[m, m] for m in keep.split(",")]

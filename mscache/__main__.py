@@ -41,7 +41,7 @@ def _lanes(args) -> list[plan.Lane]:
         lanes = [[[s] for s in scs]] if getattr(args, "serial", False) else [[[s]] for s in scs]
     only = set(args.only.split(",")) if getattr(args, "only", None) else None
     if only:
-        lanes = [[[s for s in b if _key(s) in only] for b in lane] for lane in lanes]
+        lanes = [[[s for s in b if _key(s) in only or s.model in only] for b in lane] for lane in lanes]
         lanes = [[b for b in lane if b] for lane in lanes]
         lanes = [lane for lane in lanes if lane]
         if not lanes:
@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         which = sp.add_mutually_exclusive_group()
         which.add_argument("--window", type=int, choices=(1, 2, 3), help="matrix window (3: S4L LAN peer proof)")
         which.add_argument("--control", action="store_true", help="LRU-off control DC: S2 + S9")
-        sp.add_argument("--only", help="comma list of scenario keys, e.g. S2gap600,S9")
+        sp.add_argument("--only", help="comma list of scenario keys or HF models, e.g. S2gap600,S9")
         if name == "run":
             sp.add_argument("--spend", action="store_true")
             sp.add_argument("--serial", action="store_true", help="pilot only: one scenario at a time")
