@@ -69,10 +69,10 @@ def test_load_record_has_joinable_utc_phases_and_offsets():
     assert rec["offsets_s"] == {"pod_created": 1.0, "pod_last_started": 23.0, "container_start": 25.0,
                                 "handler_ready": 45.0, "job_start": 46.0, "job_done_seen": 170.0}
     assert rec["staging_s"] == 24.0          # pod created -> container start
-    assert rec["outcome"] == "cached"        # client-side estimate; host-log join is final
+    assert rec["outcome"] == "unclear"       # 24 s fits a cached load and a fast pull alike
 
 
-@pytest.mark.parametrize("staging,want", [(4, "cached"), (58, "cached"), (139, "pull")])
+@pytest.mark.parametrize("staging,want", [(4, "cached"), (24, "unclear"), (58, "unclear"), (139, "pull")])
 def test_outcome_estimate_from_staging(staging, want):
     out = _output(container_start=T0 + 1 + staging, handler_start=T0 + 2 + staging, now=T0 + 3 + staging)
     rec = phases.load_record(submitted=T0, status={"status": "COMPLETED", "workerId": "pod1", "output": out},
@@ -84,7 +84,7 @@ def test_ai_api_floor_wait_is_flagged_so_cache_numbers_exclude_it():
     # aj82koxw08zcbp, 11-22: pod created at +0.8 s, container at +49.7 s, no transfer (local copy)
     rec = phases.load_record(submitted=T0, status={"status": "COMPLETED", "output": _output(
         container_start=T0 + 49.7, handler_start=T0 + 71, now=T0 + 72)}, pod=_pod(created=T0 + 0.8), done_seen=T0 + 200)
-    assert rec["outcome"] == "cached" and rec["floor_wait"] is True
+    assert rec["outcome"] == "unclear" and rec["floor_wait"] is True
     fast = phases.load_record(submitted=T0, status={"status": "COMPLETED", "output": _output(
         container_start=T0 + 3.9, handler_start=T0 + 25, now=T0 + 26)}, pod=_pod(created=T0 + 1), done_seen=T0 + 150)
     assert fast["floor_wait"] is False
@@ -92,7 +92,7 @@ def test_ai_api_floor_wait_is_flagged_so_cache_numbers_exclude_it():
     late = phases.load_record(submitted=T0, status={"status": "COMPLETED", "output": _output(
         container_start=T0 + 261.7, handler_start=T0 + 280, now=T0 + 281)}, pod=_pod(created=T0 + 238.1),
         done_seen=T0 + 400)
-    assert late["outcome"] == "cached" and late["floor_wait"] is False
+    assert late["outcome"] == "unclear" and late["floor_wait"] is False
 
 
 def test_staging_is_labeled_by_anchor_and_submit_to_container_is_recorded():
@@ -752,7 +752,7 @@ def test_cutoff_outcome_is_marked_as_an_estimate_for_the_host_join(staging, want
     rec = phases.load_record(submitted=T0, status={"status": "COMPLETED", "workerId": "pod1", "output": out},
                              pod=_pod(), done_seen=T0 + 200)
     assert rec["outcome"] == want and rec["outcome_estimated"] is True
-    assert rec["outcome_rule"] == f"staging_s <= {phases.CACHED_STAGING_MAX_S} s"
+    assert rec["outcome_rule"] == phases.OUTCOME_RULE
 
 
 def test_failure_outcomes_are_observed_not_estimated():
@@ -1152,3 +1152,61 @@ def test_window4_runs_dd_picks_pinned_tx3_fresh_and_ca_fresh_then_peer_only():
     assert all(m in plan.SIZE_GB for m in models)
     names = [s.endpoint_name("12031900") for lane in (tx3, ca) for b in lane for s in b]
     assert len(set(names)) == len(names) and all(len(n) <= 60 for n in names)
+
+
+# 12-03 DD on W4 CA 66lp: the d3-flash holder pulled 16.8 GB fresh from origin, container 47 s after pod
+# create (ai-api floor), and was labeled "cached (est.)". TX-3 no11 cached loads staged 21-27 s and 73y4
+# (11-22) pulled in 24 s: below the pull cutoff, staging time cannot tell the two apart.
+def test_fresh_pull_behind_the_ai_api_floor_is_unclear_not_cached():
+    rec = phases.load_record(submitted=T0, status={"status": "COMPLETED", "output": _output(
+        container_start=T0 + 48.5, handler_start=T0 + 60, now=T0 + 61)}, pod=_pod(created=T0 + 1.2),
+        done_seen=T0 + 200)
+    assert rec["staging_s"] == 47.3 and rec["floor_wait"] is True
+    assert (rec["outcome"], rec["outcome_estimated"]) == ("unclear", True)
+
+
+# DD on W4 TX-3 xy9u: transfer ended 22:54:59Z, container started 22:56:20Z; the in-container blob mtimes
+# are the only client-side hint of when the copy landed (candidate, not yet checked against host logs)
+def test_load_record_keeps_blob_mtimes_as_a_transfer_done_candidate():
+    out = _output() | {"staged_mtime_min": T0 + 5.5, "staged_mtime_max": T0 + 18.25}
+    rec = phases.load_record(submitted=T0, status={"status": "COMPLETED", "output": out}, pod=_pod(),
+                             done_seen=T0 + 200)
+    assert rec["phases_utc"]["blobs_mtime_max"] == phases.iso(T0 + 18.25)
+    assert rec["blobs_mtime_min_utc"] == phases.iso(T0 + 5.5)
+    assert rec["blobs_mtime_max_before_container_s"] == round(25 - 18.25, 1)
+    bare = phases.load_record(submitted=T0, status={"status": "COMPLETED", "output": _output()}, pod=_pod(),
+                              done_seen=T0 + 200)
+    assert bare["blobs_mtime_min_utc"] is None and bare["blobs_mtime_max_before_container_s"] is None
+
+
+def test_report_join_table_shows_the_blob_mtime_column():
+    sc = spec.s2(dc="CA-MTL-1", gpu="a40", model="m/a", gap_s=60, repeats=1)
+    _, lines, _, _ = _run(sc)
+    lines[[r["kind"] for r in lines].index("load")]["phases_utc"]["blobs_mtime_max"] = "2026-12-03T22:54:59.500Z"
+    text = report.render(lines)
+    header = next(line for line in text.splitlines() if line.startswith("| scenario"))
+    assert "blobs_mtime_max" in header and "2026-12-03T22:54:59.500Z" in text
+
+
+# DD on W4 CA jzi3oee0oxkdx6: the d3-flash holder endpoint (min=max=1) placed a second pod at 22:37:04Z,
+# after the seed job had ended, while the holder sat in Await; it staged a copy on 145k that peer rxs1
+# then mounted. The harness never saw that pod, so rxs1's copy_staged_by named a pod it had no record of.
+def test_s4lan_holder_keeps_pinning_pods_placed_while_it_waits():
+    holder, _ = spec.s4lan(dc="CA-MTL-1", gpu="a40a5000", model="m/a")
+    clock, lines, busy, signals = FakeClock(), [], {}, {}
+    rp = FakeRunpod(clock, machines=("mH",))
+    late = T0 + 400
+    pods = rp.pods
+
+    def pods_with_a_late_pod(ep):
+        if clock.now() >= late and "late" not in rp.pods_:
+            rp.pods_["late"] = _pod(created=clock.now(), machine="mL", pid="late") | {"ep": ep}
+        if clock.now() >= late + 60:
+            signals.setdefault(D4L, threading.Event()).set()
+        return pods(ep)
+    rp.pods = pods_with_a_late_pod
+    assert _driver(clock, rp, lines, signals, busy).run(holder).ok
+    assert busy[H4L]["late"] == "mL" and busy[spec.created_tag(H4L)]["late"].endswith("Z")
+    assert "late" not in busy[spec.seed_tag(H4L)]
+    only = [r for r in lines if r["kind"] == "pod_only" and r["pod_id"] == "late"]
+    assert len(only) == 1 and only[0]["machine_id"] == "mL" and only[0]["during"] == "await"

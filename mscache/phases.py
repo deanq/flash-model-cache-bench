@@ -11,10 +11,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
-# cached loads stage in 2-5 s, or 45-60 s when the ai-api wait lands here; cold pulls ran 130 s+
-CACHED_STAGING_MAX_S = 75
-OUTCOME_RULE = f"staging_s <= {CACHED_STAGING_MAX_S} s"
-ESTIMATED_OUTCOMES = frozenset({"cached", "pull"})
+# Between these two, staging time cannot tell cached from pulled: cached loads staged 2-5 s, 21-27 s
+# (TX-3 no11 12-03) or 45-60 s behind the ai-api floor, while fresh pulls took 24 s (73y4 11-22) and
+# 47 s (d3-flash 16.8 GB on CA 66lp 12-03, DD). Those loads are "unclear"; the host-log join decides.
+CACHED_SURE_MAX_S = 10    # no pull of a 10 GB+ model has staged this fast
+CACHED_STAGING_MAX_S = 75   # cold pulls of big models ran 130 s+; the ai-api floor ends below this
+OUTCOME_RULE = (f"staging_s <= {CACHED_SURE_MAX_S} s cached, > {CACHED_STAGING_MAX_S} s pull, "
+                "else unclear")
+ESTIMATED_OUTCOMES = frozenset({"cached", "pull", "unclear"})
 # ai-api's scale-from-zero floor (40 s min queue time) lands 42-50 s after submit (11-22 joined read);
 # a cached load whose container starts this late is ai-api time, not copy time
 FLOOR_MIN_S = 38
@@ -54,7 +58,9 @@ def _outcome(status: str | None, staging_s: float | None, no_worker: bool, repea
         return "unknown"
     if repeat:
         return "repeat_job"   # a worker's later job: its container started for an earlier job
-    return "cached" if staging_s <= CACHED_STAGING_MAX_S else "pull"
+    if staging_s <= CACHED_SURE_MAX_S:
+        return "cached"
+    return "unclear" if staging_s <= CACHED_STAGING_MAX_S else "pull"
 
 
 def _floor_wait(staging_s: float | None, container_start: float | None, submitted: float) -> bool:
@@ -64,6 +70,16 @@ def _floor_wait(staging_s: float | None, container_start: float | None, submitte
         return False
     started = container_start - submitted
     return started - staging_s < FLOOR_MIN_S <= started
+
+
+def _mtimes(out: dict, container_start: float | None) -> dict:
+    """Blob mtimes inside the mounted copy (seconds since epoch). Their max is a candidate for when the
+    transfer finished (DD xy9u 12-03: transfer done 81 s before container start); not yet validated
+    against host logs, so it is reported, never used for the outcome."""
+    lo, hi = out.get("staged_mtime_min"), out.get("staged_mtime_max")
+    before = round(container_start - hi, 1) if hi is not None and container_start is not None else None
+    return {"blobs_mtime_min_utc": iso(lo), "blobs_mtime_max_utc": iso(hi),
+            "blobs_mtime_max_before_container_s": before}
 
 
 def load_record(*, submitted: float, status: dict, pod: dict, done_seen: float, no_worker: bool = False) -> dict:
@@ -79,6 +95,7 @@ def load_record(*, submitted: float, status: dict, pod: dict, done_seen: float, 
     staging = (round(t["container_start"] - anchor, 1)
                if t["container_start"] is not None and anchor is not None else None)
     snapshot = out.get("snapshot")
+    mtimes = _mtimes(out, t["container_start"])
     machine = pod.get("machine") or {}
     outcome = _outcome(status.get("status"), staging, no_worker, out.get("first_job_on_worker") is False)
     estimated = outcome in ESTIMATED_OUTCOMES
@@ -97,7 +114,8 @@ def load_record(*, submitted: float, status: dict, pod: dict, done_seen: float, 
         "delay_ms": status.get("delayTime"),
         "exec_ms": status.get("executionTime"),
         "submitted": submitted,
-        "phases_utc": {k: iso(v) for k, v in t.items()},
+        "phases_utc": {**{k: iso(v) for k, v in t.items()}, "blobs_mtime_max": mtimes["blobs_mtime_max_utc"]},
+        **mtimes,
         "offsets_s": {k: round(v - submitted, 1) for k, v in t.items() if k != "submit" and v is not None},
         "pod_reused": reused,
         "floor_wait": _floor_wait(staging, t["container_start"], submitted),

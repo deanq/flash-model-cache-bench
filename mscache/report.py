@@ -4,9 +4,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from statistics import median
 
-JOIN_PHASES = ("submit", "pod_created", "pod_last_started", "container_start", "handler_ready", "job_start")
+JOIN_PHASES = ("submit", "pod_created", "pod_last_started", "blobs_mtime_max", "container_start", "handler_ready",
+               "job_start")
 ANCHOR_NOTE = ("staging_s = container start minus pod_created (new pod) or minus submit (restarted pod), "
-               "so placement wait is not in it; submit_to_container_s includes placement and the ai-api wait.")
+               "so placement wait is not in it; submit_to_container_s includes placement and the ai-api wait. "
+               "blobs_mtime_max = newest file mtime in the mounted copy: a candidate transfer-done time, "
+               "not yet checked against host logs. unclear = staging time fits both cached and pulled.")
 
 
 # the load's container did not stage its own copy: an earlier job on the worker, or an earlier pod on the machine

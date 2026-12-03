@@ -170,6 +170,8 @@ class Driver:
                      "gpu": sc.gpu, "model": sc.model}
         self._sc, self._n_eps, self._ep = sc, 0, None
         self._cut_machine: str | None = None   # S3: the interrupted pod's machine, for the redeploy
+        self._pinning: spec.Deploy | None = None   # S4L holder: the pin Deploy whose endpoint stays up
+        self._known_pods: set[str] = set()
         result = ScenarioResult(ok=True)
         try:
             self._create()
@@ -235,7 +237,28 @@ class Driver:
             if self.now() > deadline:
                 raise _Stop(f"await_timeout on {tag}")
             self.sleep(POLL_S)
+            self._pin_late_pods()
         self._event("await_done", tag=tag)
+
+    def _pin_late_pods(self) -> None:
+        """S4L holder: a min-1 endpoint still places extra pods after its seed job (CA jzi3 12-03, 22:37Z),
+        and each stages a copy. Pin them like the deploy's own pods, so peers see the copy machine."""
+        if not self._pinning or not self._ep:
+            return
+        pods = self.rp.pods(self._ep)
+        for pid, p in pods.items():
+            if pid in self._known_pods or not p.get("machineId"):
+                continue
+            self._known_pods.add(pid)
+            with _BUSY_LOCK:
+                self.busy.setdefault(self._pinning.pin, {})[pid] = p["machineId"]
+                if p.get("createdAt"):
+                    self.busy.setdefault(spec.created_tag(self._pinning.pin), {})[pid] = p["createdAt"]
+            self._event("pin", tag=self._pinning.pin, pod_id=pid, machine_id=p["machineId"])
+            self._emit({"kind": "pod_only", "step": None, "during": "await", "pod_id": pid,
+                        "machine_id": p["machineId"],
+                        "pod_created_utc": phases.iso(phases.epoch(p.get("createdAt"))),
+                        "pod_last_started_utc": phases.iso(phases.epoch(p.get("lastStartedAt")))})
 
     # ---------------------------------------------------------- interrupt
     def _interrupt(self, ep: str, i: int, step: spec.Interrupt) -> None:
@@ -425,6 +448,7 @@ class Driver:
         if d.pin:
             with _BUSY_LOCK:
                 self.busy[spec.seed_tag(d.pin)] = {r["pod_id"]: r["machine_id"] for r in recs if r["machine_id"]}
+            self._pinning, self._known_pods = d, set(seen)
         return recs
 
     def _staged_by(self, rec: dict, d: spec.Deploy, seen: dict) -> dict:
